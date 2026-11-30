@@ -124,11 +124,15 @@ class ShopRepository(
     fun observeAttendance(shopId: String): Flow<List<AttendanceRecord>> =
         observeSubcollection(shopId, "attendance")
 
-    fun observeActivities(shopId: String, ownerId: String): Flow<List<ActivityLog>> {
+    fun observeActivities(shopId: String, ownerId: String, currentUid: String): Flow<List<ActivityLog>> {
         val uid = requireUserId()
         val path = "shops/$shopId/activities"
-        return shopRef(shopId).collection("activities")
-            .whereEqualTo("ownerId", ownerId)
+        val query = if (ownerId == currentUid) {
+            shopRef(shopId).collection("activities").whereEqualTo("ownerId", ownerId)
+        } else {
+            shopRef(shopId).collection("activities").whereArrayContains("adminUids", currentUid)
+        }
+        return query
             .snapshots()
             .map { snap ->
                 snap.toObjects(ActivityLog::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
@@ -166,12 +170,15 @@ class ShopRepository(
             val shopId = "shop_${SecurityUtils.sanitizeId(uid).take(24)}"
             val safeName = displayName.trim().ifBlank { "Admin" }.take(80)
             val shopTitle = "$safeName's Shop".take(80)
+            val authEmail = auth.currentUser?.email?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }?.take(120)
             val batch = db.batch()
             batch.set(
                 shopRef(shopId),
                 mapOf(
                     "ownerId" to uid,
                     "memberUids" to listOf(uid),
+                    "adminUids" to listOf(uid),
+                    "adminEmails" to listOfNotNull(authEmail),
                     "name" to shopTitle,
                     "adminPinHash" to "",
                     "createdAt" to FieldValue.serverTimestamp(),
@@ -179,7 +186,6 @@ class ShopRepository(
                 )
             )
             val userRef = db.collection("users").document(uid)
-            val authEmail = auth.currentUser?.email?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }?.take(120)
             if (userDoc.exists()) {
                 val userUpdates = mutableMapOf<String, Any>(
                     "displayName" to safeName,
@@ -228,6 +234,28 @@ class ShopRepository(
     private fun emailInviteDocId(email: String): String =
         "email_${SecurityUtils.sha256(email.trim().lowercase()).take(40)}"
 
+    suspend fun tryJoinEmailInviteIfMatches(
+        emailRaw: String,
+        passwordRaw: String,
+        displayName: String
+    ): JoinShopResult? {
+        val cleanEmail = emailRaw.trim().lowercase()
+        if (!cleanEmail.contains("@") || passwordRaw.isBlank()) return null
+        val lookupCode = emailInviteDocId(cleanEmail)
+        return try {
+            requireUserId()
+            val inviteSnap = db.collection("invites").document(lookupCode).get().await()
+            if (!inviteSnap.exists()) return null
+            val invite = inviteSnap.toObject(ShopInvite::class.java) ?: return null
+            if (invite.passcodeHash != SecurityUtils.sha256(passwordRaw)) return null
+            joinShopWithInvite("", cleanEmail, passwordRaw, displayName).getOrNull()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     suspend fun joinShopWithInvite(
         inviteCodeRaw: String,
         workerIdentifierRaw: String,
@@ -259,13 +287,15 @@ class ShopRepository(
                 return Result.failure(IllegalArgumentException("Email/Username or password does not match"))
             }
 
-            shopRef(invite.shopId).update(
-                mapOf(
-                    "memberUids" to FieldValue.arrayUnion(uid),
-                    "lastInviteCode" to lookupCode,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
+            val shopUpdates = mutableMapOf<String, Any>(
+                "memberUids" to FieldValue.arrayUnion(uid),
+                "lastInviteCode" to lookupCode,
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            if (invite.hasAdminAccess) {
+                shopUpdates["adminUids"] = FieldValue.arrayUnion(uid)
+            }
+            shopRef(invite.shopId).update(shopUpdates).await()
 
             val userRef = db.collection("users").document(uid)
             val existingUserDoc = userRef.get().await()
@@ -447,7 +477,9 @@ class ShopRepository(
             appendActivityToBatch(
                 batch, shop, actor, "STOCK_ADD",
                 "Added ${type.name.lowercase()} location: $trimmed",
-                trimmed, 0.0
+                trimmed, 0.0,
+                targetCollection = "locations",
+                targetId = locRef.id
             )
             batch.commit().await()
             Result.success(Unit)
@@ -526,7 +558,11 @@ class ShopRepository(
             appendActivityToBatch(
                 batch, shop, actor, "STOCK_ADD",
                 "Added $quantity × $trimmedName to ${location.name}",
-                location.name, quantity * costPrice
+                location.name, quantity * costPrice,
+                targetCollection = "items",
+                targetId = itemRef.id,
+                itemId = itemRef.id,
+                quantityDelta = quantity
             )
             batch.commit().await()
             Result.success(Unit)
@@ -572,7 +608,15 @@ class ShopRepository(
             appendActivityToBatch(
                 batch, shop, actor, "STOCK_EDIT",
                 "Updated $trimmedName (${item.locationName}): qty $quantity",
-                item.locationName, 0.0
+                item.locationName, 0.0,
+                targetCollection = "items",
+                targetId = item.id,
+                itemId = item.id,
+                quantityDelta = quantity - item.quantity,
+                previousQuantity = item.quantity,
+                previousCostPrice = item.costPrice,
+                previousSellingPrice = item.defaultSellingPrice,
+                previousName = item.name
             )
             batch.commit().await()
             Result.success(Unit)
@@ -629,8 +673,10 @@ class ShopRepository(
                 )
             )
 
+            val targetDocId: String
             if (existingTargetItem != null) {
-                val tgtRef = shopRef(shop.id).collection("items").document(existingTargetItem.id)
+                targetDocId = existingTargetItem.id
+                val tgtRef = shopRef(shop.id).collection("items").document(targetDocId)
                 batch.update(
                     tgtRef,
                     mapOf(
@@ -640,6 +686,7 @@ class ShopRepository(
                 )
             } else {
                 val newRef = shopRef(shop.id).collection("items").document()
+                targetDocId = newRef.id
                 val payload = mapOf(
                     "shopId" to shop.id,
                     "ownerId" to shop.ownerId,
@@ -662,7 +709,13 @@ class ShopRepository(
             appendActivityToBatch(
                 batch, shop, actor, "STOCK_TRANSFER",
                 "Transferred $qtyToTransfer × ${sourceItem.name}: ${sourceItem.locationName} -> ${targetLocation.name}",
-                targetLocation.name, 0.0
+                targetLocation.name, 0.0,
+                targetCollection = "items",
+                targetId = sourceItem.id,
+                secondaryId = targetDocId,
+                itemId = sourceItem.id,
+                quantityDelta = qtyToTransfer,
+                secondaryExisted = (existingTargetItem != null)
             )
             batch.commit().await()
             Result.success(Unit)
@@ -766,7 +819,12 @@ class ShopRepository(
             appendActivityToBatch(
                 batch, shop, actor, actionCode,
                 "Sold $quantity × ${item.name} from ${item.locationName} ($modeText)",
-                item.locationName, totalAmount
+                item.locationName, totalAmount,
+                targetCollection = "sales",
+                targetId = saleRef.id,
+                secondaryId = createdCreditId,
+                itemId = item.id,
+                quantityDelta = quantity
             )
 
             batch.commit().await()
@@ -850,7 +908,11 @@ class ShopRepository(
             appendActivityToBatch(
                 batch, shop, actor, "CREDIT_NEW",
                 "$label $cleanPerson: $cleanItem ($quantity)",
-                null, totalAmount
+                null, totalAmount,
+                targetCollection = "credits",
+                targetId = creditRef.id,
+                quantityDelta = quantity,
+                amountDelta = totalAmount
             )
             batch.commit().await()
             Result.success(Unit)
@@ -889,10 +951,14 @@ class ShopRepository(
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             )
+            val actualAdded = (newPaid - credit.paidAmount).coerceAtLeast(0.0)
             appendActivityToBatch(
                 batch, shop, actor, "CREDIT_PAYMENT",
                 "Recorded payment for ${credit.personName} (${credit.itemName})",
-                null, paymentAddAmount
+                null, paymentAddAmount,
+                targetCollection = "credits",
+                targetId = credit.id,
+                amountDelta = actualAdded
             )
             batch.commit().await()
             Result.success(Unit)
@@ -955,7 +1021,11 @@ class ShopRepository(
             appendActivityToBatch(
                 batch, shop, actor, "CREDIT_ADD_MORE",
                 "$dirText: ${credit.itemName}$qtySuffix",
-                null, addAmount
+                null, addAmount,
+                targetCollection = "credits",
+                targetId = credit.id,
+                quantityDelta = addQuantity,
+                amountDelta = addAmount
             )
             batch.commit().await()
             Result.success(Unit)
@@ -995,19 +1065,34 @@ class ShopRepository(
         password: String,
         roleTitle: String,
         phone: String?,
-        actor: StaffSession
+        actor: StaffSession,
+        grantAdmin: Boolean = false
     ): Result<String> {
         val path = "shops/${shop.id}/workers"
         return try {
             val uid = requireUserId()
-            check(shop.ownerId == uid && actor.isAdminSession) { "Only Admin can create worker accounts" }
-            val cleanName = fullName.trim()
+            check(uid in shop.effectiveAdminUids && actor.isAdminSession) { "Only Admin can create worker accounts" }
+            if (grantAdmin) {
+                check(shop.ownerId == uid) { "Only the primary Shop Owner can grant Admin privilege" }
+            }
+
             val cleanEmail = email?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }?.take(120)
-            val cleanUser = username.trim()
-                .ifBlank { cleanEmail?.substringBefore('@') ?: cleanName.lowercase().replace(" ", "_") }
+            val cleanPhone = phone?.trim()?.takeIf { it.isNotEmpty() }?.take(40)
+            val derivedName = fullName.trim()
+                .ifBlank { cleanEmail?.substringBefore('@') ?: "" }
+                .ifBlank { username.trim() }
+                .ifBlank { cleanPhone ?: "" }
+                .take(80)
+            require(derivedName.isNotEmpty()) { "Worker name or email is required" }
+
+            val rawUserCandidate = username.trim()
+                .ifBlank { cleanEmail?.substringBefore('@') ?: derivedName.lowercase().replace(Regex("[^a-z0-9._-]"), "") }
+                .lowercase()
+                .replace(Regex("\\s+"), "_")
+                .replace(Regex("[^a-z0-9._-]"), "")
+            val cleanUser = rawUserCandidate
+                .ifBlank { "staff_${SecurityUtils.generateInviteCode(5).lowercase()}" }
                 .take(60)
-            require(cleanName.isNotEmpty() && cleanName.length <= 80) { "Worker name required" }
-            require(cleanUser.isNotEmpty() && cleanUser.length <= 60) { "Username required" }
             require(password.length >= 4) { "Password must be at least 4 characters" }
 
             val hash = SecurityUtils.sha256(password)
@@ -1015,27 +1100,37 @@ class ShopRepository(
             val inviteCode = SecurityUtils.generateInviteCode(8)
             val inviteRef = db.collection("invites").document(inviteCode)
 
+            val existingEmailInvite = if (cleanEmail != null) {
+                try {
+                    db.collection("invites").document(emailInviteDocId(cleanEmail)).get().await()
+                } catch (_: Exception) {
+                    null
+                }
+            } else null
+
+            val effectiveRole = roleTitle.trim().ifBlank { if (grantAdmin) "Admin" else "Sales Staff" }.take(60)
             val batch = db.batch()
             val workerPayload = mapOf(
                 "shopId" to shop.id,
                 "ownerId" to shop.ownerId,
                 "memberUids" to shop.memberUids,
-                "fullName" to cleanName,
+                "fullName" to derivedName,
                 "username" to cleanUser,
                 "email" to cleanEmail,
                 "passcodeHash" to hash,
-                "roleTitle" to roleTitle.trim().ifBlank { "Sales Staff" }.take(60),
-                "phone" to phone?.trim()?.takeIf { it.isNotEmpty() }?.take(40),
+                "roleTitle" to effectiveRole,
+                "phone" to cleanPhone,
                 "accountStatus" to AccountStatus.ACTIVE.name,
                 "canSell" to true,
-                "canAddStock" to false,
-                "canEditStock" to false,
-                "canAddCredit" to false,
-                "canIncreaseCredit" to false,
-                "canRecordPayment" to false,
-                "canDelete" to false,
-                "canViewReports" to false,
-                "canEditProfile" to false,
+                "canAddStock" to grantAdmin,
+                "canEditStock" to grantAdmin,
+                "canAddCredit" to grantAdmin,
+                "canIncreaseCredit" to grantAdmin,
+                "canRecordPayment" to grantAdmin,
+                "canDelete" to grantAdmin,
+                "canViewReports" to grantAdmin,
+                "canEditProfile" to grantAdmin,
+                "hasAdminAccess" to grantAdmin,
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
             ).filterValues { it != null } as Map<String, Any>
@@ -1050,6 +1145,7 @@ class ShopRepository(
                 "workerUsername" to cleanUser,
                 "workerEmail" to cleanEmail,
                 "passcodeHash" to hash,
+                "hasAdminAccess" to grantAdmin,
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
             ).filterValues { it != null } as Map<String, Any>
@@ -1057,32 +1153,45 @@ class ShopRepository(
 
             if (cleanEmail != null) {
                 val emailInviteRef = db.collection("invites").document(emailInviteDocId(cleanEmail))
-                val existingEmailInvite = try {
-                    emailInviteRef.get().await()
-                } catch (_: Exception) {
-                    null
-                }
-                if (existingEmailInvite == null || !existingEmailInvite.exists()) {
+                if (existingEmailInvite != null && !existingEmailInvite.exists()) {
                     batch.set(emailInviteRef, invitePayload)
-                } else if (existingEmailInvite.getString("ownerId") == uid) {
-                    batch.update(
-                        emailInviteRef,
-                        mapOf(
-                            "shopId" to shop.id,
-                            "shopName" to cleanShopName,
-                            "workerId" to workerRef.id,
-                            "workerUsername" to cleanUser,
-                            "workerEmail" to cleanEmail,
-                            "passcodeHash" to hash,
-                            "updatedAt" to FieldValue.serverTimestamp()
-                        )
+                } else if (existingEmailInvite != null && existingEmailInvite.getString("ownerId") == shop.ownerId) {
+                    val existingIsAdmin = existingEmailInvite.getBoolean("hasAdminAccess") == true
+                    val inviteUpdates = mutableMapOf<String, Any>(
+                        "shopId" to shop.id,
+                        "shopName" to cleanShopName,
+                        "workerId" to workerRef.id,
+                        "workerUsername" to cleanUser,
+                        "workerEmail" to cleanEmail,
+                        "passcodeHash" to hash,
+                        "updatedAt" to FieldValue.serverTimestamp()
                     )
+                    if (shop.ownerId == uid) {
+                        inviteUpdates["hasAdminAccess"] = grantAdmin
+                    } else if (existingIsAdmin) {
+                        // Co-admin cannot overwrite an existing admin email invite
+                        inviteUpdates.clear()
+                    }
+                    if (inviteUpdates.isNotEmpty()) {
+                        batch.update(emailInviteRef, inviteUpdates)
+                    }
                 }
+            }
+
+            if (grantAdmin && cleanEmail != null) {
+                batch.update(
+                    shopRef(shop.id),
+                    mapOf(
+                        "adminEmails" to FieldValue.arrayUnion(cleanEmail),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
             }
 
             appendActivityToBatch(
                 batch, shop, actor, "TEAM",
-                "Created worker account: $cleanName (@$cleanUser)",
+                if (grantAdmin) "Created Co-Admin account: $derivedName (@$cleanUser)"
+                else "Created worker account: $derivedName (@$cleanUser)",
                 null, 0.0
             )
             batch.commit().await()
@@ -1103,7 +1212,10 @@ class ShopRepository(
         val path = "shops/${shop.id}/workers/${worker.id}"
         return try {
             val uid = requireUserId()
-            check(shop.ownerId == uid && actor.isAdminSession) { "Only Admin can update worker accounts" }
+            check(uid in shop.effectiveAdminUids && actor.isAdminSession) { "Only Admin can update worker accounts" }
+            if (worker.hasAdminAccess) {
+                check(shop.ownerId == uid) { "Only primary Shop Owner can modify a Co-Admin account" }
+            }
             val next = if (worker.parsedStatus == AccountStatus.ACTIVE) AccountStatus.INACTIVE.name else AccountStatus.ACTIVE.name
             shopRef(shop.id).collection("workers").document(worker.id).update(
                 mapOf("accountStatus" to next, "updatedAt" to FieldValue.serverTimestamp())
@@ -1126,27 +1238,187 @@ class ShopRepository(
         val path = "shops/${shop.id}/workers/${worker.id}"
         return try {
             val uid = requireUserId()
-            check(shop.ownerId == uid && actor.isAdminSession) { "Only Admin can update worker permissions" }
-            shopRef(shop.id).collection("workers").document(worker.id).update(
-                mapOf(
-                    "accountStatus" to updated.accountStatus,
-                    "canSell" to updated.canSell,
-                    "canAddStock" to updated.canAddStock,
-                    "canEditStock" to updated.canEditStock,
-                    "canAddCredit" to updated.canAddCredit,
-                    "canIncreaseCredit" to updated.canIncreaseCredit,
-                    "canRecordPayment" to updated.canRecordPayment,
-                    "canDelete" to updated.canDelete,
-                    "canViewReports" to updated.canViewReports,
-                    "canEditProfile" to updated.canEditProfile,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
+            check(uid in shop.effectiveAdminUids && actor.isAdminSession) { "Only Admin can update worker permissions" }
+            if (worker.hasAdminAccess || updated.hasAdminAccess) {
+                check(shop.ownerId == uid) { "Only primary Shop Owner can modify Admin privileges" }
+            }
+            val updates = mutableMapOf<String, Any>(
+                "accountStatus" to updated.accountStatus,
+                "canSell" to updated.canSell,
+                "canAddStock" to updated.canAddStock,
+                "canEditStock" to updated.canEditStock,
+                "canAddCredit" to updated.canAddCredit,
+                "canIncreaseCredit" to updated.canIncreaseCredit,
+                "canRecordPayment" to updated.canRecordPayment,
+                "canDelete" to updated.canDelete,
+                "canViewReports" to updated.canViewReports,
+                "canEditProfile" to updated.canEditProfile,
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            if (shop.ownerId == uid) {
+                updates["hasAdminAccess"] = updated.hasAdminAccess
+            }
+            shopRef(shop.id).collection("workers").document(worker.id).update(updates).await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun setWorkerAdminAccess(
+        shop: Shop,
+        worker: WorkerAccount,
+        enableAdmin: Boolean,
+        actor: StaffSession
+    ): Result<Unit> {
+        val path = "shops/${shop.id}/workers/${worker.id}"
+        return try {
+            val uid = requireUserId()
+            check(shop.ownerId == uid && actor is StaffSession.Admin) {
+                "Only primary Shop Owner can grant or revoke Admin privilege"
+            }
+
+            val workerUpdates = mutableMapOf<String, Any>(
+                "hasAdminAccess" to enableAdmin,
+                "roleTitle" to if (enableAdmin) "Admin" else if (worker.roleTitle == "Admin") "Sales Staff" else worker.roleTitle,
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            if (enableAdmin) {
+                workerUpdates["accountStatus"] = AccountStatus.ACTIVE.name
+                workerUpdates["canSell"] = true
+                workerUpdates["canAddStock"] = true
+                workerUpdates["canEditStock"] = true
+                workerUpdates["canAddCredit"] = true
+                workerUpdates["canIncreaseCredit"] = true
+                workerUpdates["canRecordPayment"] = true
+                workerUpdates["canDelete"] = true
+                workerUpdates["canViewReports"] = true
+                workerUpdates["canEditProfile"] = true
+            }
+
+            val cleanEmail = worker.email?.trim()?.lowercase()?.takeIf { it.isNotBlank() }
+            val linkedUid = worker.linkedUid?.trim()?.takeIf { it.isNotBlank() && it != shop.ownerId }
+
+            val emailInviteRef = cleanEmail?.let { db.collection("invites").document(emailInviteDocId(it)) }
+            val existingEmailInvite = if (emailInviteRef != null) {
+                try {
+                    emailInviteRef.get().await()
+                } catch (_: Exception) {
+                    null
+                }
+            } else null
+
+            val batch = db.batch()
+            batch.update(shopRef(shop.id).collection("workers").document(worker.id), workerUpdates)
+
+            val shopUpdates = mutableMapOf<String, Any>("updatedAt" to FieldValue.serverTimestamp())
+            if (enableAdmin) {
+                if (cleanEmail != null) shopUpdates["adminEmails"] = FieldValue.arrayUnion(cleanEmail)
+                if (linkedUid != null) shopUpdates["adminUids"] = FieldValue.arrayUnion(linkedUid)
+            } else {
+                if (cleanEmail != null) shopUpdates["adminEmails"] = FieldValue.arrayRemove(cleanEmail)
+                if (linkedUid != null) shopUpdates["adminUids"] = FieldValue.arrayRemove(linkedUid)
+            }
+            if (shopUpdates.size > 1) {
+                batch.update(shopRef(shop.id), shopUpdates)
+            }
+
+            if (emailInviteRef != null && existingEmailInvite != null && existingEmailInvite.exists() &&
+                existingEmailInvite.getString("ownerId") == shop.ownerId
+            ) {
+                batch.update(
+                    emailInviteRef,
+                    mapOf(
+                        "hasAdminAccess" to enableAdmin,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+            }
+
+            appendActivityToBatch(
+                batch, shop, actor, "TEAM",
+                if (enableAdmin) "Granted Admin privilege to ${worker.fullName}"
+                else "Removed Admin privilege from ${worker.fullName}",
+                null, 0.0
+            )
+            batch.commit().await()
+
+            if (enableAdmin && linkedUid != null) {
+                val updatedShop = shop.copy(adminUids = (shop.effectiveAdminUids + linkedUid).distinct())
+                syncMemberUidsAcrossShop(updatedShop)
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun grantAdminByEmail(
+        shop: Shop,
+        emailRaw: String,
+        fullNameOpt: String?,
+        passwordOpt: String?,
+        existingWorkers: List<WorkerAccount>,
+        actor: StaffSession
+    ): Result<String> {
+        val path = "shops/${shop.id}/workers"
+        return try {
+            val uid = requireUserId()
+            check(shop.ownerId == uid && actor is StaffSession.Admin) {
+                "Only primary Shop Owner can add Co-Admin accounts"
+            }
+            val cleanEmail = emailRaw.trim().lowercase().take(120)
+            require(cleanEmail.isNotBlank() && cleanEmail.contains("@")) {
+                "Enter a valid email address"
+            }
+
+            val existing = existingWorkers.firstOrNull {
+                it.email?.trim()?.equals(cleanEmail, ignoreCase = true) == true ||
+                    it.username.equals(cleanEmail.substringBefore('@'), ignoreCase = true)
+            }
+            if (existing != null) {
+                if (!passwordOpt.isNullOrBlank()) {
+                    require(passwordOpt.length >= 4) { "Password must be at least 4 characters" }
+                    val newHash = SecurityUtils.sha256(passwordOpt)
+                    shopRef(shop.id).collection("workers").document(existing.id).update(
+                        mapOf(
+                            "email" to cleanEmail,
+                            "passcodeHash" to newHash,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    ).await()
+                }
+                setWorkerAdminAccess(shop, existing.copy(email = cleanEmail), true, actor).getOrThrow()
+                val code = generateWorkerInvite(shop, existing.copy(email = cleanEmail, hasAdminAccess = true), actor)
+                    .getOrElse { "" }
+                return Result.success(code)
+            }
+
+            val pass = passwordOpt?.takeIf { it.isNotBlank() }
+                ?: throw IllegalArgumentException("Password (min 4 chars) is required for a new Admin email")
+            require(pass.length >= 4) { "Password must be at least 4 characters" }
+            val cleanName = fullNameOpt?.trim()?.takeIf { it.isNotBlank() } ?: cleanEmail.substringBefore('@')
+            addWorker(
+                shop = shop,
+                fullName = cleanName,
+                username = cleanEmail.substringBefore('@'),
+                email = cleanEmail,
+                password = pass,
+                roleTitle = "Admin",
+                phone = null,
+                actor = actor,
+                grantAdmin = true
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
             Result.failure(e)
         }
     }
@@ -1227,8 +1499,36 @@ class ShopRepository(
         val path = "shops/${shop.id}/workers/${worker.id}"
         return try {
             val uid = requireUserId()
-            check(shop.ownerId == uid && actor.isAdminSession) { "Only Admin can delete worker accounts" }
-            shopRef(shop.id).collection("workers").document(worker.id).delete().await()
+            check(uid in shop.effectiveAdminUids && actor.isAdminSession) { "Only Admin can delete worker accounts" }
+            if (worker.hasAdminAccess) {
+                check(shop.ownerId == uid) { "Only primary Shop Owner can remove a Co-Admin account" }
+            }
+            val batch = db.batch()
+            batch.delete(shopRef(shop.id).collection("workers").document(worker.id))
+            if (shop.ownerId == uid) {
+                val cleanEmail = worker.email?.trim()?.lowercase()?.takeIf { it.isNotBlank() }
+                val linkedUid = worker.linkedUid?.trim()?.takeIf { it.isNotBlank() && it != shop.ownerId }
+                val shopUpdates = mutableMapOf<String, Any>("updatedAt" to FieldValue.serverTimestamp())
+                if (cleanEmail != null) shopUpdates["adminEmails"] = FieldValue.arrayRemove(cleanEmail)
+                if (linkedUid != null) shopUpdates["adminUids"] = FieldValue.arrayRemove(linkedUid)
+                if (shopUpdates.size > 1) {
+                    batch.update(shopRef(shop.id), shopUpdates)
+                }
+            }
+            batch.commit().await()
+
+            val cleanEmail = worker.email?.trim()?.lowercase()?.takeIf { it.isNotBlank() }
+            if (cleanEmail != null) {
+                try {
+                    val emailInviteRef = db.collection("invites").document(emailInviteDocId(cleanEmail))
+                    val snap = emailInviteRef.get().await()
+                    if (snap.exists() && snap.getString("shopId") == shop.id) {
+                        emailInviteRef.delete().await()
+                    }
+                } catch (_: Exception) {
+                    // Best-effort cleanup
+                }
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -1244,7 +1544,10 @@ class ShopRepository(
         var activePath = "invites/$code"
         return try {
             val uid = requireUserId()
-            check(shop.ownerId == uid && actor.isAdminSession) { "Only Admin can create invite codes" }
+            check(uid in shop.effectiveAdminUids && actor.isAdminSession) { "Only Admin can create invite codes" }
+            if (worker.hasAdminAccess) {
+                check(shop.ownerId == uid) { "Only primary Shop Owner can share Co-Admin invites" }
+            }
             val cleanShopName = shop.name.trim().ifBlank { "ShopLedger" }.take(80)
             val cleanUser = worker.username.trim().ifBlank { worker.fullName.trim().ifBlank { "staff" } }.take(60)
             val cleanEmail = worker.email?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }?.take(120)
@@ -1258,6 +1561,7 @@ class ShopRepository(
                 "workerUsername" to cleanUser,
                 "workerEmail" to cleanEmail,
                 "passcodeHash" to worker.passcodeHash,
+                "hasAdminAccess" to worker.hasAdminAccess,
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
             ).filterValues { it != null } as Map<String, Any>
@@ -1271,24 +1575,26 @@ class ShopRepository(
                 } catch (_: Exception) {
                     null
                 }
-                if (existingSnap == null || !existingSnap.exists()) {
+                if (existingSnap != null && !existingSnap.exists()) {
                     activeOp = OperationType.CREATE
                     activePath = "invites/${emailInviteRef.id}"
                     emailInviteRef.set(createPayload).await()
-                } else if (existingSnap.getString("ownerId") == uid) {
+                } else if (existingSnap != null && existingSnap.getString("ownerId") == shop.ownerId) {
+                    val invUpdates = mutableMapOf<String, Any>(
+                        "shopId" to shop.id,
+                        "shopName" to cleanShopName,
+                        "workerId" to worker.id,
+                        "workerUsername" to cleanUser,
+                        "workerEmail" to cleanEmail,
+                        "passcodeHash" to worker.passcodeHash,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                    if (shop.ownerId == uid) {
+                        invUpdates["hasAdminAccess"] = worker.hasAdminAccess
+                    }
                     activeOp = OperationType.UPDATE
                     activePath = "invites/${emailInviteRef.id}"
-                    emailInviteRef.update(
-                        mapOf(
-                            "shopId" to shop.id,
-                            "shopName" to cleanShopName,
-                            "workerId" to worker.id,
-                            "workerUsername" to cleanUser,
-                            "workerEmail" to cleanEmail,
-                            "passcodeHash" to worker.passcodeHash,
-                            "updatedAt" to FieldValue.serverTimestamp()
-                        )
-                    ).await()
+                    emailInviteRef.update(invUpdates).await()
                 }
             }
             Result.success(code)
@@ -1296,6 +1602,235 @@ class ShopRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, activeOp, activePath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun reviewActivity(
+        shop: Shop,
+        activity: ActivityLog,
+        accept: Boolean,
+        actor: StaffSession
+    ): Result<Unit> {
+        val path = "shops/${shop.id}/activities/${activity.id}"
+        return try {
+            val uid = requireUserId()
+            check(uid in shop.effectiveAdminUids && actor.isAdminSession) {
+                "Only Admin can accept or disaccept activities"
+            }
+
+            val actRef = shopRef(shop.id).collection("activities").document(activity.id)
+            val reviewerName = actor.actorName.trim().ifBlank { "Admin" }.take(80)
+            val reviewedMillis = System.currentTimeMillis()
+            val newStatus = if (accept) ApprovalStatus.ACCEPTED.name else ApprovalStatus.DISACCEPTED.name
+
+            db.runTransaction { transaction ->
+                // 1. ALL reads MUST happen before any writes
+                val actSnap = transaction.get(actRef)
+                if (!actSnap.exists()) {
+                    throw IllegalStateException("Notification record no longer exists")
+                }
+                val currentStatus = actSnap.getString("approvalStatus") ?: ApprovalStatus.ACCEPTED.name
+                if (currentStatus != ApprovalStatus.PENDING.name) {
+                    throw IllegalStateException("Already reviewed ($currentStatus)")
+                }
+
+                val targetCollection = actSnap.getString("targetCollection") ?: activity.targetCollection
+                val targetId = actSnap.getString("targetId") ?: activity.targetId
+                val secondaryId = actSnap.getString("secondaryId") ?: activity.secondaryId
+                val itemId = actSnap.getString("itemId") ?: activity.itemId
+
+                val targetRef = if (!accept && !targetCollection.isNullOrBlank() && !targetId.isNullOrBlank()) {
+                    shopRef(shop.id).collection(targetCollection).document(targetId)
+                } else null
+
+                val itemRef = if (!accept && !itemId.isNullOrBlank()) {
+                    shopRef(shop.id).collection("items").document(itemId)
+                } else null
+
+                val secondaryCollection = when (activity.actionType) {
+                    "SALE_CREDIT" -> "credits"
+                    "STOCK_TRANSFER" -> "items"
+                    else -> null
+                }
+                val secondaryRef = if (!accept && secondaryCollection != null && !secondaryId.isNullOrBlank()) {
+                    shopRef(shop.id).collection(secondaryCollection).document(secondaryId)
+                } else null
+
+                val targetSnap = if (targetRef != null && targetRef.path != itemRef?.path) {
+                    transaction.get(targetRef)
+                } else null
+                val itemSnap = if (itemRef != null) transaction.get(itemRef) else null
+                val secondarySnap = if (secondaryRef != null) transaction.get(secondaryRef) else null
+
+                // 2. Perform revert writes if Disaccepting
+                if (!accept) {
+                    val qtyDelta = actSnap.getLong("quantityDelta") ?: activity.quantityDelta ?: 0L
+                    val amtDelta = actSnap.getDouble("amountDelta") ?: activity.amountDelta ?: 0.0
+
+                    when (activity.actionType) {
+                        "SALE_CASH" -> {
+                            if (targetRef != null && targetSnap?.exists() == true) {
+                                transaction.delete(targetRef)
+                            }
+                            if (itemRef != null && itemSnap?.exists() == true && qtyDelta > 0L) {
+                                transaction.update(
+                                    itemRef,
+                                    mapOf(
+                                        "quantity" to FieldValue.increment(qtyDelta),
+                                        "updatedAt" to FieldValue.serverTimestamp()
+                                    )
+                                )
+                            }
+                        }
+
+                        "SALE_CREDIT" -> {
+                            if (targetRef != null && targetSnap?.exists() == true) {
+                                transaction.delete(targetRef)
+                            }
+                            if (secondaryRef != null && secondarySnap?.exists() == true) {
+                                transaction.delete(secondaryRef)
+                            }
+                            if (itemRef != null && itemSnap?.exists() == true && qtyDelta > 0L) {
+                                transaction.update(
+                                    itemRef,
+                                    mapOf(
+                                        "quantity" to FieldValue.increment(qtyDelta),
+                                        "updatedAt" to FieldValue.serverTimestamp()
+                                    )
+                                )
+                            }
+                        }
+
+                        "CREDIT_NEW" -> {
+                            if (targetRef != null && targetSnap?.exists() == true) {
+                                transaction.delete(targetRef)
+                            }
+                        }
+
+                        "CREDIT_PAYMENT" -> {
+                            if (targetRef != null && targetSnap?.exists() == true && amtDelta > 0.0) {
+                                val oldPaid = targetSnap.getDouble("paidAmount") ?: 0.0
+                                val totalAmt = targetSnap.getDouble("totalAmount") ?: 0.0
+                                val revertedPaid = (oldPaid - amtDelta).coerceAtLeast(0.0).coerceAtMost(totalAmt)
+                                val revertedStatus = when {
+                                    revertedPaid >= totalAmt && totalAmt > 0.0 -> CreditStatus.PAID.name
+                                    revertedPaid > 0.0 -> CreditStatus.PARTIAL.name
+                                    else -> CreditStatus.NOT_PAID.name
+                                }
+                                transaction.update(
+                                    targetRef,
+                                    mapOf(
+                                        "paidAmount" to revertedPaid,
+                                        "status" to revertedStatus,
+                                        "updatedAt" to FieldValue.serverTimestamp()
+                                    )
+                                )
+                            }
+                        }
+
+                        "CREDIT_ADD_MORE" -> {
+                            if (targetRef != null && targetSnap?.exists() == true) {
+                                val oldQty = targetSnap.getLong("quantity") ?: 1L
+                                val oldTotal = targetSnap.getDouble("totalAmount") ?: 0.0
+                                val oldPaid = targetSnap.getDouble("paidAmount") ?: 0.0
+                                val revertedQty = (oldQty - qtyDelta).coerceAtLeast(1L)
+                                val revertedTotal = (oldTotal - amtDelta).coerceAtLeast(oldPaid).coerceAtLeast(0.0)
+                                val revertedStatus = when {
+                                    oldPaid >= revertedTotal && revertedTotal > 0.0 -> CreditStatus.PAID.name
+                                    oldPaid > 0.0 -> CreditStatus.PARTIAL.name
+                                    else -> CreditStatus.NOT_PAID.name
+                                }
+                                transaction.update(
+                                    targetRef,
+                                    mapOf(
+                                        "quantity" to revertedQty,
+                                        "totalAmount" to revertedTotal,
+                                        "status" to revertedStatus,
+                                        "updatedAt" to FieldValue.serverTimestamp()
+                                    )
+                                )
+                            }
+                        }
+
+                        "STOCK_ADD" -> {
+                            if (targetCollection == "locations") {
+                                if (targetRef != null && targetSnap?.exists() == true && targetId != "loc_main_shop") {
+                                    transaction.delete(targetRef)
+                                }
+                            } else {
+                                if (itemRef != null && itemSnap?.exists() == true) {
+                                    transaction.delete(itemRef)
+                                } else if (targetRef != null && targetSnap?.exists() == true) {
+                                    transaction.delete(targetRef)
+                                }
+                            }
+                        }
+
+                        "STOCK_EDIT" -> {
+                            if (itemRef != null && itemSnap?.exists() == true) {
+                                val updates = mutableMapOf<String, Any>("updatedAt" to FieldValue.serverTimestamp())
+                                val prevQty = actSnap.getLong("previousQuantity") ?: activity.previousQuantity
+                                val prevCost = actSnap.getDouble("previousCostPrice") ?: activity.previousCostPrice
+                                val prevSell = actSnap.getDouble("previousSellingPrice") ?: activity.previousSellingPrice
+                                val prevName = actSnap.getString("previousName") ?: activity.previousName
+                                if (prevQty != null && prevQty >= 0L) updates["quantity"] = prevQty
+                                if (prevCost != null && prevCost >= 0.0) updates["costPrice"] = prevCost
+                                if (prevSell != null && prevSell >= 0.0) updates["defaultSellingPrice"] = prevSell
+                                if (!prevName.isNullOrBlank()) updates["name"] = prevName
+                                if (updates.size > 1) {
+                                    transaction.update(itemRef, updates)
+                                }
+                            }
+                        }
+
+                        "STOCK_TRANSFER" -> {
+                            if (itemRef != null && itemSnap?.exists() == true && qtyDelta > 0L) {
+                                transaction.update(
+                                    itemRef,
+                                    mapOf(
+                                        "quantity" to FieldValue.increment(qtyDelta),
+                                        "updatedAt" to FieldValue.serverTimestamp()
+                                    )
+                                )
+                            }
+                            if (secondaryRef != null && secondarySnap?.exists() == true) {
+                                val secExisted = actSnap.getBoolean("secondaryExisted") ?: activity.secondaryExisted ?: true
+                                val curSecQty = secondarySnap.getLong("quantity") ?: 0L
+                                if (!secExisted && curSecQty <= qtyDelta) {
+                                    transaction.delete(secondaryRef)
+                                } else if (qtyDelta > 0L) {
+                                    val newSecQty = (curSecQty - qtyDelta).coerceAtLeast(0L)
+                                    transaction.update(
+                                        secondaryRef,
+                                        mapOf(
+                                            "quantity" to newSecQty,
+                                            "updatedAt" to FieldValue.serverTimestamp()
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 3. Always update approval status while preserving notification record
+                transaction.update(
+                    actRef,
+                    mapOf(
+                        "approvalStatus" to newStatus,
+                        "reviewedBy" to reviewerName,
+                        "reviewedAtMillis" to reviewedMillis,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+            }.await()
+
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
             Result.failure(e)
         }
     }
@@ -1312,7 +1847,7 @@ class ShopRepository(
         val path = "shops/${shop.id}/tasks"
         return try {
             val uid = requireUserId()
-            check(shop.ownerId == uid && actor.isAdminSession) { "Only Admin can assign tasks" }
+            check(uid in shop.effectiveAdminUids && actor.isAdminSession) { "Only Admin can assign tasks" }
             val cleanTitle = title.trim()
             require(cleanTitle.isNotEmpty() && cleanTitle.length <= 120) { "Task title required" }
 
@@ -1386,7 +1921,7 @@ class ShopRepository(
         val path = "shops/${shop.id}/tasks/${task.id}"
         return try {
             val uid = requireUserId()
-            check(shop.ownerId == uid && actor.isAdminSession) { "Only Admin can delete tasks" }
+            check(uid in shop.effectiveAdminUids && actor.isAdminSession) { "Only Admin can delete tasks" }
             shopRef(shop.id).collection("tasks").document(task.id).delete().await()
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -1472,13 +2007,27 @@ class ShopRepository(
         actionType: String,
         summary: String,
         locationName: String?,
-        amount: Double
+        amount: Double,
+        targetCollection: String? = null,
+        targetId: String? = null,
+        secondaryId: String? = null,
+        itemId: String? = null,
+        quantityDelta: Long? = null,
+        amountDelta: Double? = null,
+        previousQuantity: Long? = null,
+        previousCostPrice: Double? = null,
+        previousSellingPrice: Double? = null,
+        previousName: String? = null,
+        secondaryExisted: Boolean? = null
     ) {
         val actRef = shopRef(shop.id).collection("activities").document()
+        val isWorkerReviewable = actor is StaffSession.Worker && !actor.worker.hasAdminAccess
+        val status = if (isWorkerReviewable) ApprovalStatus.PENDING.name else ApprovalStatus.ACCEPTED.name
         val payload = mapOf(
             "shopId" to shop.id,
             "ownerId" to shop.ownerId,
             "memberUids" to shop.memberUids,
+            "adminUids" to shop.effectiveAdminUids,
             "actorId" to actor.actorId,
             "actorName" to actor.actorName,
             "actionType" to actionType,
@@ -1486,6 +2035,18 @@ class ShopRepository(
             "locationName" to locationName?.take(80),
             "amount" to amount,
             "eventEpochMillis" to System.currentTimeMillis(),
+            "approvalStatus" to status,
+            "targetCollection" to targetCollection,
+            "targetId" to targetId,
+            "secondaryId" to secondaryId,
+            "itemId" to itemId,
+            "quantityDelta" to quantityDelta,
+            "amountDelta" to amountDelta,
+            "previousQuantity" to previousQuantity,
+            "previousCostPrice" to previousCostPrice,
+            "previousSellingPrice" to previousSellingPrice,
+            "previousName" to previousName?.take(120),
+            "secondaryExisted" to secondaryExisted,
             "createdAt" to FieldValue.serverTimestamp(),
             "updatedAt" to FieldValue.serverTimestamp()
         ).filterValues { it != null } as Map<String, Any>
@@ -1500,7 +2061,7 @@ class ShopRepository(
         val path = "shops/${shop.id}"
         return try {
             val uid = requireUserId()
-            check(shop.ownerId == uid && actor.isAdminSession) { "Only Admin can reset shop data" }
+            check(shop.ownerId == uid && actor is StaffSession.Admin) { "Only primary Shop Owner can reset shop data" }
 
             val colsToClear = mutableListOf(
                 "sales", "credits", "items", "tasks", "attendance", "activities"
@@ -1554,6 +2115,8 @@ class ShopRepository(
                         shopRef(shop.id),
                         mapOf(
                             "memberUids" to listOf(uid),
+                            "adminUids" to listOf(uid),
+                            "adminEmails" to emptyList<String>(),
                             "updatedAt" to FieldValue.serverTimestamp()
                         )
                     )
@@ -1572,29 +2135,36 @@ class ShopRepository(
 
     suspend fun syncMemberUidsAcrossShop(shop: Shop) {
         val uid = auth.currentUser?.uid ?: return
-        if (shop.ownerId != uid || shop.memberUids.size <= 1) return
-        val subcollections = listOf(
-            "locations", "items", "sales", "credits",
-            "workers", "tasks", "attendance", "activities"
-        )
+        val needsMemberSync = shop.memberUids.size > 1
+        val needsAdminSync = shop.effectiveAdminUids.size > 1
+        if (shop.ownerId != uid || (!needsMemberSync && !needsAdminSync)) return
+        val subcollections = if (needsMemberSync) {
+            listOf(
+                "locations", "items", "sales", "credits",
+                "workers", "tasks", "attendance", "activities"
+            )
+        } else {
+            listOf("activities")
+        }
         try {
             var batch = db.batch()
             var pendingUpdates = 0
             for (col in subcollections) {
-                val snap = shopRef(shop.id).collection(col)
-                    .whereArrayContains("memberUids", uid)
-                    .get()
-                    .await()
+                val snap = if (col == "activities") {
+                    shopRef(shop.id).collection(col).whereEqualTo("ownerId", uid).get().await()
+                } else {
+                    shopRef(shop.id).collection(col).whereArrayContains("memberUids", uid).get().await()
+                }
                 for (doc in snap.documents) {
                     val docMembers = (doc.get("memberUids") as? List<*>)?.mapNotNull { it as? String } ?: emptyList()
-                    if (!docMembers.containsAll(shop.memberUids)) {
-                        batch.update(
-                            doc.reference,
-                            mapOf(
-                                "memberUids" to shop.memberUids,
-                                "updatedAt" to FieldValue.serverTimestamp()
-                            )
-                        )
+                    val docAdmins = (doc.get("adminUids") as? List<*>)?.mapNotNull { it as? String } ?: emptyList()
+                    val membersNeedUpdate = needsMemberSync && !docMembers.containsAll(shop.memberUids)
+                    val adminsNeedUpdate = (col == "activities") && !docAdmins.containsAll(shop.effectiveAdminUids)
+                    if (membersNeedUpdate || adminsNeedUpdate) {
+                        val updates = mutableMapOf<String, Any>("updatedAt" to FieldValue.serverTimestamp())
+                        if (membersNeedUpdate) updates["memberUids"] = shop.memberUids
+                        if (adminsNeedUpdate) updates["adminUids"] = shop.effectiveAdminUids
+                        batch.update(doc.reference, updates)
                         pendingUpdates++
                         if (pendingUpdates >= 400) {
                             batch.commit().await()

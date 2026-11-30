@@ -106,6 +106,7 @@ fun ActivityTeamScreen(
     attendance: List<AttendanceRecord>,
     workers: List<WorkerAccount>,
     staffSession: StaffSession,
+    isPrimaryOwner: Boolean,
     labels: AppLabels,
     isBusy: Boolean,
     isDarkTheme: Boolean = false,
@@ -114,8 +115,11 @@ fun ActivityTeamScreen(
     onOpenProfileSettings: () -> Unit = {},
     onOpenStaffSwitch: () -> Unit,
     onOpenJoinShop: () -> Unit,
+    onReviewActivity: (ActivityLog, Boolean) -> Unit,
     onUpdateShopSettings: (String, String?) -> Unit,
-    onAddWorker: (fullName: String, username: String, email: String?, password: String, role: String, phone: String?, onInvite: (String) -> Unit) -> Unit,
+    onAddWorker: (fullName: String, username: String, email: String?, password: String, role: String, phone: String?, grantAdmin: Boolean, onInvite: (String) -> Unit, onError: (String) -> Unit) -> Unit,
+    onGrantAdminByEmail: (email: String, fullName: String?, password: String?, onDone: (String) -> Unit, onError: (String) -> Unit) -> Unit,
+    onSetWorkerAdminAccess: (WorkerAccount, Boolean) -> Unit,
     onToggleWorkerStatus: (WorkerAccount) -> Unit,
     onUpdateWorkerPermissions: (WorkerAccount, WorkerAccount) -> Unit,
     onDeleteWorker: (WorkerAccount) -> Unit,
@@ -131,6 +135,9 @@ fun ActivityTeamScreen(
         mutableStateOf(if (staffSession.isAdminSession) ActivitySubTab.LOGS else ActivitySubTab.TASKS)
     }
     var showAddWorkerDialog by remember { mutableStateOf(false) }
+    var addWorkerError by remember { mutableStateOf<String?>(null) }
+    var showGrantAdminDialog by remember { mutableStateOf(false) }
+    var grantAdminError by remember { mutableStateOf<String?>(null) }
     var showAssignTaskDialog by remember { mutableStateOf(false) }
     var inviteDialogInfo by remember { mutableStateOf<Triple<String, String?, String>?>(null) }
     var expandedWorkerId by remember { mutableStateOf<String?>(null) }
@@ -253,31 +260,14 @@ fun ActivityTeamScreen(
                     }
                 } else {
                     items(sortedActivities.take(80), key = { it.id }) { log ->
-                        Card(
-                            modifier = Modifier.widthIn(max = 720.dp).fillMaxWidth(),
-                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(12.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    Text(log.summary, style = MaterialTheme.typography.titleSmall)
-                                    Text(
-                                        text = "${log.actorName} • ${EthiopianCalendar.formatDate(log.eventEpochMillis, labels.isAmharic)} • ${EthiopianCalendar.formatTimeWithSeconds(log.eventEpochMillis)}",
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                                if (log.amount > 0.0) {
-                                    Text(
-                                        text = formatEtb(log.amount, labels.isAmharic),
-                                        style = MaterialTheme.typography.labelLarge.copy(fontFamily = MonoFontFamily),
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
-                                }
-                            }
+                        Column(modifier = Modifier.widthIn(max = 720.dp).fillMaxWidth()) {
+                            ActivityApprovalCard(
+                                log = log,
+                                isAmharic = labels.isAmharic,
+                                isBusy = isBusy,
+                                onAccept = { onReviewActivity(log, true) },
+                                onDisaccept = { onReviewActivity(log, false) }
+                            )
                         }
                     }
                 }
@@ -520,7 +510,10 @@ fun ActivityTeamScreen(
                             }
                             if (staffSession.isAdminSession) {
                                 Button(
-                                    onClick = { showAddWorkerDialog = true },
+                                    onClick = {
+                                        addWorkerError = null
+                                        showAddWorkerDialog = true
+                                    },
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .testTag("add_worker_button")
@@ -545,7 +538,20 @@ fun ActivityTeamScreen(
                     )
                 }
 
-                if (staffSession.isAdminSession) {
+                if (isPrimaryOwner) {
+                    item {
+                        CoAdminManagementCard(
+                            shop = shop,
+                            workers = workers,
+                            isAmharic = labels.isAmharic,
+                            isBusy = isBusy,
+                            onAddAdminClick = {
+                                grantAdminError = null
+                                showGrantAdminDialog = true
+                            }
+                        )
+                    }
+
                     item {
                         ShopSettingsCard(
                             shop = shop,
@@ -554,6 +560,9 @@ fun ActivityTeamScreen(
                             onSave = onUpdateShopSettings
                         )
                     }
+                }
+
+                if (staffSession.isAdminSession) {
 
                     item {
                         Column(
@@ -622,7 +631,7 @@ fun ActivityTeamScreen(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .clip(RoundedCornerShape(10.dp))
-                                            .clickable(enabled = staffSession.isAdminSession) {
+                                            .clickable(enabled = staffSession.isAdminSession && (!worker.hasAdminAccess || isPrimaryOwner)) {
                                                 expandedWorkerId = if (isExpanded) null else worker.id
                                             }
                                             .padding(vertical = 4.dp)
@@ -634,7 +643,26 @@ fun ActivityTeamScreen(
                                             modifier = Modifier.weight(1f),
                                             verticalArrangement = Arrangement.spacedBy(2.dp)
                                         ) {
-                                            Text(worker.fullName, style = MaterialTheme.typography.titleMedium)
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Text(worker.fullName, style = MaterialTheme.typography.titleMedium)
+                                                if (worker.hasAdminAccess) {
+                                                    Surface(
+                                                        color = MaterialTheme.colorScheme.primaryContainer,
+                                                        shape = RoundedCornerShape(6.dp)
+                                                    ) {
+                                                        Text(
+                                                            text = if (labels.isAmharic) "አድሚን" else "ADMIN",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = MaterialTheme.colorScheme.primary,
+                                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                        )
+                                                    }
+                                                }
+                                            }
                                             Text(
                                                 text = "@${worker.username} • ${worker.roleTitle}",
                                                 style = MaterialTheme.typography.bodyMedium,
@@ -680,14 +708,16 @@ fun ActivityTeamScreen(
                                                     )
                                                 }
                                             }
-                                            Icon(
-                                                imageVector = if (isExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                                                contentDescription = if (isExpanded) "Collapse permissions" else "Expand permissions"
-                                            )
+                                            if (!worker.hasAdminAccess || isPrimaryOwner) {
+                                                Icon(
+                                                    imageVector = if (isExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                                    contentDescription = if (isExpanded) "Collapse permissions" else "Expand permissions"
+                                                )
+                                            }
                                         }
                                     }
 
-                                if (staffSession.isAdminSession) {
+                                if (staffSession.isAdminSession && (!worker.hasAdminAccess || isPrimaryOwner)) {
                                     AnimatedVisibility(visible = isExpanded) {
                                         Column(
                                             modifier = Modifier
@@ -703,6 +733,30 @@ fun ActivityTeamScreen(
                                                 style = MaterialTheme.typography.titleSmall,
                                                 color = MaterialTheme.colorScheme.primary
                                             )
+
+                                            if (isPrimaryOwner) {
+                                                Surface(
+                                                    color = if (worker.hasAdminAccess) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                                                    else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                                                    shape = RoundedCornerShape(10.dp),
+                                                    modifier = Modifier.fillMaxWidth()
+                                                ) {
+                                                    PermissionSwitchRow(
+                                                        title = if (labels.isAmharic) "ሙሉ የአድሚን ፍቃድ (Admin Privilege)" else "Admin Privilege (Co-Admin)",
+                                                        subtitle = if (labels.isAmharic) {
+                                                            "እንደ ዋና አድሚን ሁሉንም ስራዎች፣ ማሳወቂያዎች እና Accept/Disaccept መቆጣጠር ይችላል"
+                                                        } else {
+                                                            "Full Admin access including Activity Feed, Notifications & Accept/Disaccept"
+                                                        },
+                                                        checked = worker.hasAdminAccess,
+                                                        enabled = !isBusy,
+                                                        testTag = "perm_${worker.id}_admin_access",
+                                                        onCheckedChange = { enable ->
+                                                            onSetWorkerAdminAccess(worker, enable)
+                                                        }
+                                                    )
+                                                }
+                                            }
 
                                             Surface(
                                                 color = if (isAccessOn) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
@@ -876,19 +930,73 @@ fun ActivityTeamScreen(
         AddWorkerDialog(
             isAmharic = labels.isAmharic,
             isBusy = isBusy,
-            onDismiss = { showAddWorkerDialog = false },
-            onCreate = { name, username, email, pass, role, phone ->
-                onAddWorker(name, username, email, pass, role, phone) { code ->
-                    pendingExpandUsername = username.ifBlank {
-                        email?.substringBefore('@') ?: name
-                    }.trim()
-                    showAddWorkerDialog = false
-                    inviteDialogInfo = Triple(
-                        username.ifBlank { email?.substringBefore('@') ?: name },
-                        email,
-                        code
-                    )
-                }
+            isPrimaryOwner = isPrimaryOwner,
+            errorMessage = addWorkerError,
+            onClearError = { addWorkerError = null },
+            onDismiss = {
+                addWorkerError = null
+                showAddWorkerDialog = false
+            },
+            onCreate = { name, username, email, pass, role, phone, grantAdmin ->
+                addWorkerError = null
+                onAddWorker(
+                    name,
+                    username,
+                    email,
+                    pass,
+                    role,
+                    phone,
+                    grantAdmin,
+                    { code ->
+                        pendingExpandUsername = username.ifBlank {
+                            email?.substringBefore('@') ?: name
+                        }.trim()
+                        showAddWorkerDialog = false
+                        inviteDialogInfo = Triple(
+                            username.ifBlank { email?.substringBefore('@') ?: name },
+                            email,
+                            code
+                        )
+                    },
+                    { err ->
+                        addWorkerError = err
+                    }
+                )
+            }
+        )
+    }
+
+    if (showGrantAdminDialog && isPrimaryOwner) {
+        GrantAdminEmailDialog(
+            workers = workers,
+            isAmharic = labels.isAmharic,
+            isBusy = isBusy,
+            errorMessage = grantAdminError,
+            onClearError = { grantAdminError = null },
+            onDismiss = {
+                grantAdminError = null
+                showGrantAdminDialog = false
+            },
+            onGrant = { adminEmail, adminName, adminPass ->
+                grantAdminError = null
+                onGrantAdminByEmail(
+                    adminEmail,
+                    adminName,
+                    adminPass,
+                    { code ->
+                        showGrantAdminDialog = false
+                        if (code.isNotBlank()) {
+                            inviteDialogInfo = Triple(
+                                adminName?.ifBlank { adminEmail.substringBefore('@') } ?: adminEmail.substringBefore('@'),
+                                adminEmail,
+                                code
+                            )
+                        }
+                    },
+                    { err ->
+                        grantAdminError = err
+                    }
+                )
             }
         )
     }
@@ -1153,11 +1261,271 @@ internal fun PermissionSwitchRow(
 }
 
 @Composable
+internal fun CoAdminManagementCard(
+    shop: Shop,
+    workers: List<WorkerAccount>,
+    isAmharic: Boolean,
+    isBusy: Boolean,
+    onAddAdminClick: () -> Unit
+) {
+    val adminWorkers = remember(workers) { workers.filter { it.hasAdminAccess } }
+    val adminEmails = remember(shop.adminEmails, adminWorkers) {
+        (shop.adminEmails + adminWorkers.mapNotNull { it.email })
+            .map { it.trim().lowercase() }
+            .filter { it.isNotBlank() }
+            .distinct()
+    }
+
+    Card(
+        modifier = Modifier.widthIn(max = 720.dp).fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (isAmharic) "ተጨማሪ አድሚኖች (Admins)" else "Admins & Co-Admins",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    Text(
+                        text = if (isAmharic) {
+                            "ሌላ ኢሜይል የአድሚን ፍቃድ ሰጥተው እንደ ዋና አድሚን እንዲያስተዳድሩ ያድርጉ"
+                        } else {
+                            "Grant Admin privilege to another email so they can manage sales, stock, workers & notifications"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            if (adminWorkers.isNotEmpty() || adminEmails.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    adminWorkers.forEach { aw ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "${aw.fullName} (${aw.email ?: "@${aw.username}"})",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Text(
+                                    text = if (isAmharic) "አድሚን" else "ADMIN",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                    }
+                    adminEmails.filter { email ->
+                        adminWorkers.none { it.email?.trim()?.equals(email, ignoreCase = true) == true }
+                    }.forEach { extraEmail ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = extraEmail,
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            OutlinedButton(
+                onClick = onAddAdminClick,
+                enabled = !isBusy,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .defaultMinSize(minHeight = 48.dp)
+                    .testTag("add_admin_by_email_button")
+            ) {
+                Icon(Icons.Default.AdminPanelSettings, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.size(6.dp))
+                Text(
+                    if (isAmharic) "+ አዲስ አድሚን በኢሜይል ጨምር (Admin Privilege)"
+                    else "+ Add Co-Admin by Email"
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun GrantAdminEmailDialog(
+    workers: List<WorkerAccount>,
+    isAmharic: Boolean,
+    isBusy: Boolean,
+    errorMessage: String?,
+    onClearError: () -> Unit,
+    onDismiss: () -> Unit,
+    onGrant: (email: String, fullName: String?, password: String?) -> Unit
+) {
+    var email by remember { mutableStateOf("") }
+    var fullName by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    var showPassword by remember { mutableStateOf(false) }
+
+    val matchingWorker = remember(email, workers) {
+        val clean = email.trim().lowercase()
+        if (clean.isBlank()) null
+        else workers.firstOrNull {
+            it.email?.trim()?.equals(clean, ignoreCase = true) == true ||
+                it.username.equals(clean.substringBefore('@'), ignoreCase = true)
+        }
+    }
+    val passwordValid = if (matchingWorker != null) {
+        password.isBlank() || password.length >= 4
+    } else {
+        password.length >= 4
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(if (isAmharic) "አድሚን ፍቃድ ስጥ (Add Admin)" else "Grant Admin Privilege")
+        },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = if (isAmharic) {
+                        "የሰውየውን ኢሜይል (ለምሳሌ 123@gmail.com) ያስገቡ። ነባር ሰራተኛ ከሆነ ወዲያው አድሚን ይሆናል፣ አዲስ ከሆነ ፓስዎርድ ያስገቡ።"
+                    } else {
+                        "Enter an email to grant full Admin privilege. If they are already a worker, they will be promoted immediately."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (errorMessage != null) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = errorMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
+                OutlinedTextField(
+                    value = email,
+                    onValueChange = { email = it.trim(); onClearError() },
+                    label = { Text(if (isAmharic) "የአድሚን ኢሜይል" else "Admin Email") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("grant_admin_email_input")
+                )
+                if (matchingWorker != null) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = if (isAmharic) {
+                                "ተገኝቷል: ${matchingWorker.fullName} — ወደ አድሚን ከፍ ይላል"
+                            } else {
+                                "Matched existing worker: ${matchingWorker.fullName} — will be promoted to Admin"
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                } else {
+                    OutlinedTextField(
+                        value = fullName,
+                        onValueChange = { fullName = it; onClearError() },
+                        label = { Text(if (isAmharic) "ስም (አማራጭ)" else "Full Name (Optional)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it; onClearError() },
+                    label = {
+                        Text(
+                            if (matchingWorker != null) {
+                                if (isAmharic) "አዲስ ፓስዎርድ (አማራጭ)" else "New Password (Optional)"
+                            } else {
+                                if (isAmharic) "መግቢያ ፓስዎርድ (4+ ፊደል)" else "Login Password (min 4 chars)"
+                            }
+                        )
+                    },
+                    visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    trailingIcon = {
+                        IconButton(
+                            onClick = { showPassword = !showPassword },
+                            modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (showPassword) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                contentDescription = if (showPassword) "Hide password" else "Show password"
+                            )
+                        }
+                    },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("grant_admin_password_input")
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    onGrant(
+                        email.trim(),
+                        fullName.trim().takeIf { it.isNotBlank() },
+                        password.takeIf { it.isNotBlank() }
+                    )
+                },
+                enabled = !isBusy && email.contains("@") && passwordValid,
+                modifier = Modifier.testTag("confirm_grant_admin_button")
+            ) {
+                Text(if (isAmharic) "አድሚን አድርግ" else "Grant Admin")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text(if (isAmharic) "ሰርዝ" else "Cancel") }
+        }
+    )
+}
+
+@Composable
 private fun AddWorkerDialog(
     isAmharic: Boolean,
     isBusy: Boolean,
+    isPrimaryOwner: Boolean,
+    errorMessage: String?,
+    onClearError: () -> Unit,
     onDismiss: () -> Unit,
-    onCreate: (name: String, username: String, email: String?, password: String, role: String, phone: String?) -> Unit
+    onCreate: (name: String, username: String, email: String?, password: String, role: String, phone: String?, grantAdmin: Boolean) -> Unit
 ) {
     var fullName by remember { mutableStateOf("") }
     var email by remember { mutableStateOf("") }
@@ -1167,6 +1535,9 @@ private fun AddWorkerDialog(
     var showPassword by remember { mutableStateOf(false) }
     var roleTitle by remember { mutableStateOf("Sales Staff") }
     var phone by remember { mutableStateOf("") }
+    var grantAdmin by remember { mutableStateOf(false) }
+
+    val hasIdentity = fullName.isNotBlank() || email.isNotBlank() || username.isNotBlank()
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1183,31 +1554,49 @@ private fun AddWorkerDialog(
                 ) {
                     Text(
                         text = if (isAmharic) {
-                            "የሰራተኛውን ስም፣ ኢሜይል እና ፓስዎርድ ያስገቡ። ከፈጠሩ በኋላ ስሙን ነክተው አክሰስ ON/OFF ማድረግ ይችላሉ።"
+                            "የሰራተኛውን ስም፣ ኢሜይል፣ ፓስዎርድ እና ስልክ ያስገቡ። ከፈጠሩ በኋላ በስማቸው ወይም በኢሜይላቸው መግባት ይችላሉ።"
                         } else {
-                            "Enter the worker's Name, Email & Password. Add, Edit, Delete & Profile Edit start OFF until you turn them ON."
+                            "Enter Name, Email, Password & Phone. After creation, login works with their Name, Email, or Username."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSecondaryContainer,
                         modifier = Modifier.padding(10.dp)
                     )
                 }
+                if (errorMessage != null) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = errorMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
                 OutlinedTextField(
                     value = fullName,
                     onValueChange = {
                         fullName = it
+                        onClearError()
                         if (!usernameManuallyEdited && email.isBlank()) {
                             username = it.trim().lowercase().replace(Regex("[^a-z0-9._-]"), "")
                         }
                     },
                     label = { Text(if (isAmharic) "ስም / ሙሉ ስም" else "First / Full Name") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("add_worker_name_input")
                 )
                 OutlinedTextField(
                     value = email,
                     onValueChange = {
                         email = it.trim()
+                        onClearError()
                         if (!usernameManuallyEdited && email.contains("@")) {
                             username = email.substringBefore("@").lowercase().replace(Regex("[^a-z0-9._-]"), "")
                         }
@@ -1215,11 +1604,13 @@ private fun AddWorkerDialog(
                     label = { Text(if (isAmharic) "የሰራተኛ ኢሜይል (መግቢያ)" else "Worker Email (Recommended)") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("add_worker_email_input")
                 )
                 OutlinedTextField(
                     value = password,
-                    onValueChange = { password = it },
+                    onValueChange = { password = it; onClearError() },
                     label = { Text(if (isAmharic) "ፓስዎርድ (ቢያንስ 4 ፊደል)" else "Password (min 4 chars)") },
                     visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
@@ -1235,23 +1626,28 @@ private fun AddWorkerDialog(
                         }
                     },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("add_worker_password_input")
                 )
                 OutlinedTextField(
                     value = phone,
-                    onValueChange = { phone = it },
+                    onValueChange = { phone = it; onClearError() },
                     label = { Text(if (isAmharic) "ስልክ ቁጥር (አማራጭ)" else "Phone Number (Optional)") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("add_worker_phone_input")
                 )
                 OutlinedTextField(
                     value = username,
                     onValueChange = {
                         usernameManuallyEdited = true
                         username = it.trim()
+                        onClearError()
                     },
-                    label = { Text(if (isAmharic) "መግቢያ Username" else "Login Username") },
+                    label = { Text(if (isAmharic) "መግቢያ Username (አማራጭ)" else "Login Username (Auto if blank)") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -1262,18 +1658,44 @@ private fun AddWorkerDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
+                if (isPrimaryOwner) {
+                    PermissionSwitchRow(
+                        title = if (isAmharic) "የአድሚን ፍቃድ ስጥ (Co-Admin)" else "Grant Admin Privilege",
+                        subtitle = if (isAmharic) "ሙሉ የአድሚን ስልጣን ይኖረዋል" else "Full Admin access to all features & notifications",
+                        checked = grantAdmin,
+                        enabled = !isBusy,
+                        testTag = "add_worker_grant_admin_switch",
+                        onCheckedChange = {
+                            grantAdmin = it
+                            if (it && roleTitle == "Sales Staff") {
+                                roleTitle = "Admin"
+                            }
+                        }
+                    )
+                }
             }
         },
         confirmButton = {
             Button(
                 onClick = {
                     val cleanEmail = email.trim().takeIf { it.isNotBlank() }
+                    val effectiveName = fullName.trim()
+                        .ifBlank { cleanEmail?.substringBefore('@') ?: username.trim() }
                     val cleanUser = username.trim().ifBlank {
-                        cleanEmail?.substringBefore('@') ?: fullName.trim().lowercase().replace(Regex("[^a-z0-9]"), "")
+                        cleanEmail?.substringBefore('@') ?: effectiveName.lowercase().replace(Regex("[^a-z0-9._-]"), "")
                     }
-                    onCreate(fullName, cleanUser, cleanEmail, password, roleTitle, phone.trim().takeIf { it.isNotBlank() })
+                    onCreate(
+                        effectiveName,
+                        cleanUser,
+                        cleanEmail,
+                        password,
+                        roleTitle,
+                        phone.trim().takeIf { it.isNotBlank() },
+                        grantAdmin
+                    )
                 },
-                enabled = !isBusy && fullName.isNotBlank() && (email.isNotBlank() || username.isNotBlank()) && password.length >= 4
+                enabled = !isBusy && hasIdentity && password.length >= 4,
+                modifier = Modifier.testTag("confirm_create_worker_button")
             ) {
                 Text(if (isAmharic) "አካውንት ፍጠር" else "Create Worker")
             }

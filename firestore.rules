@@ -40,6 +40,10 @@ service cloud.firestore {
       return !(key in data) || data[key] is bool;
     }
 
+    function isOptionalStringList(data, key, maxLen) {
+      return !(key in data) || (data[key] is list && data[key].size() <= maxLen);
+    }
+
     function isShopMemberRead(shopId) {
       return isSignedIn() &&
              isValidId(shopId) &&
@@ -58,6 +62,36 @@ service cloud.firestore {
                getAfter(/databases/$(database)/documents/shops/$(shopId)).data.ownerId == request.auth.uid ||
                request.auth.uid in getAfter(/databases/$(database)/documents/shops/$(shopId)).data.memberUids
              );
+    }
+
+    function isShopAdmin(shopId) {
+      return isSignedIn() &&
+             isValidId(shopId) &&
+             exists(/databases/$(database)/documents/shops/$(shopId)) &&
+             (
+               get(/databases/$(database)/documents/shops/$(shopId)).data.ownerId == request.auth.uid ||
+               ('adminUids' in get(/databases/$(database)/documents/shops/$(shopId)).data &&
+                request.auth.uid in get(/databases/$(database)/documents/shops/$(shopId)).data.adminUids)
+             );
+    }
+
+    function isShopAdminByParent(shopId) {
+      return isSignedIn() &&
+             isValidId(shopId) &&
+             existsAfter(/databases/$(database)/documents/shops/$(shopId)) &&
+             (
+               getAfter(/databases/$(database)/documents/shops/$(shopId)).data.ownerId == request.auth.uid ||
+               ('adminUids' in getAfter(/databases/$(database)/documents/shops/$(shopId)).data &&
+                request.auth.uid in getAfter(/databases/$(database)/documents/shops/$(shopId)).data.adminUids)
+             );
+    }
+
+    function inviteGrantsAdmin(shopId, inviteCode) {
+      return isValidId(inviteCode) &&
+             exists(/databases/$(database)/documents/invites/$(inviteCode)) &&
+             get(/databases/$(database)/documents/invites/$(inviteCode)).data.shopId == shopId &&
+             'hasAdminAccess' in get(/databases/$(database)/documents/invites/$(inviteCode)).data &&
+             get(/databases/$(database)/documents/invites/$(inviteCode)).data.hasAdminAccess == true;
     }
 
     function parentShopOwner(shopId) {
@@ -94,6 +128,8 @@ service cloud.firestore {
     function isValidShop(data) {
       return data.ownerId is string && isValidId(data.ownerId) &&
              isValidMemberUids(data.memberUids) &&
+             isOptionalStringList(data, 'adminUids', 50) &&
+             isOptionalStringList(data, 'adminEmails', 50) &&
              data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
              data.adminPinHash is string && data.adminPinHash.size() <= 128 &&
              isOptionalString(data, 'lastInviteCode', 64) &&
@@ -109,6 +145,7 @@ service cloud.firestore {
              data.workerUsername is string && data.workerUsername.size() >= 1 && data.workerUsername.size() <= 60 &&
              isOptionalString(data, 'workerEmail', 120) &&
              data.passcodeHash is string && data.passcodeHash.size() >= 1 && data.passcodeHash.size() <= 128 &&
+             isOptionalBool(data, 'hasAdminAccess') &&
              isValidTimestamp(data.createdAt) &&
              isValidTimestamp(data.updatedAt);
     }
@@ -206,6 +243,7 @@ service cloud.firestore {
              isOptionalBool(data, 'canDelete') &&
              isOptionalBool(data, 'canViewReports') &&
              isOptionalBool(data, 'canEditProfile') &&
+             isOptionalBool(data, 'hasAdminAccess') &&
              isValidTimestamp(data.createdAt) &&
              isValidTimestamp(data.updatedAt);
     }
@@ -244,6 +282,7 @@ service cloud.firestore {
       return data.shopId == shopId &&
              data.ownerId is string && isValidId(data.ownerId) &&
              isValidMemberUids(data.memberUids) &&
+             isOptionalStringList(data, 'adminUids', 50) &&
              data.actorId is string && data.actorId.size() >= 1 && data.actorId.size() <= 128 &&
              data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 80 &&
              data.actionType is string && data.actionType.size() >= 1 && data.actionType.size() <= 40 &&
@@ -251,6 +290,20 @@ service cloud.firestore {
              isOptionalString(data, 'locationName', 80) &&
              data.amount is number &&
              data.eventEpochMillis is int && data.eventEpochMillis > 0 &&
+             (!('approvalStatus' in data) || data.approvalStatus in ['PENDING', 'ACCEPTED', 'DISACCEPTED']) &&
+             isOptionalString(data, 'reviewedBy', 80) &&
+             (!('reviewedAtMillis' in data) || (data.reviewedAtMillis is int && data.reviewedAtMillis >= 0)) &&
+             isOptionalString(data, 'targetCollection', 32) &&
+             isOptionalString(data, 'targetId', 128) &&
+             isOptionalString(data, 'secondaryId', 128) &&
+             isOptionalString(data, 'itemId', 128) &&
+             (!('quantityDelta' in data) || data.quantityDelta is int) &&
+             (!('amountDelta' in data) || data.amountDelta is number) &&
+             (!('previousQuantity' in data) || (data.previousQuantity is int && data.previousQuantity >= 0)) &&
+             (!('previousCostPrice' in data) || (data.previousCostPrice is number && data.previousCostPrice >= 0)) &&
+             (!('previousSellingPrice' in data) || (data.previousSellingPrice is number && data.previousSellingPrice >= 0)) &&
+             isOptionalString(data, 'previousName', 120) &&
+             isOptionalBool(data, 'secondaryExisted') &&
              isValidTimestamp(data.createdAt) &&
              isValidTimestamp(data.updatedAt);
     }
@@ -284,9 +337,14 @@ service cloud.firestore {
 
       allow create: if isSignedIn() &&
                        isValidId(inviteCode) &&
-                       incoming().ownerId == request.auth.uid &&
+                       (
+                         incoming().ownerId == request.auth.uid ||
+                         (isShopAdmin(incoming().shopId) &&
+                          incoming().ownerId == get(/databases/$(database)/documents/shops/$(incoming().shopId)).data.ownerId &&
+                          (!('hasAdminAccess' in incoming()) || incoming().hasAdminAccess == false))
+                       ) &&
                        incoming().keys().hasAll(['shopId', 'shopName', 'ownerId', 'workerId', 'workerUsername', 'passcodeHash', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['shopId', 'shopName', 'ownerId', 'workerId', 'workerUsername', 'workerEmail', 'passcodeHash', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['shopId', 'shopName', 'ownerId', 'workerId', 'workerUsername', 'workerEmail', 'passcodeHash', 'hasAdminAccess', 'createdAt', 'updatedAt']) &&
                        isValidInvite(incoming());
 
       allow update: if isSignedIn() &&
@@ -296,15 +354,21 @@ service cloud.firestore {
                        incoming().createdAt == existing().createdAt &&
                        (
                          (existing().ownerId == request.auth.uid &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['shopId', 'shopName', 'workerId', 'workerUsername', 'workerEmail', 'passcodeHash', 'hasAdminAccess', 'updatedAt'])) ||
+                         (isShopAdmin(existing().shopId) &&
+                          (!('hasAdminAccess' in existing()) || existing().hasAdminAccess == false) &&
+                          (!('hasAdminAccess' in incoming()) || incoming().hasAdminAccess == false) &&
                           incoming().diff(existing()).affectedKeys().hasOnly(['shopId', 'shopName', 'workerId', 'workerUsername', 'workerEmail', 'passcodeHash', 'updatedAt'])) ||
                          (exists(/databases/$(database)/documents/shops/$(existing().shopId)/workers/$(existing().workerId)) &&
                           get(/databases/$(database)/documents/shops/$(existing().shopId)/workers/$(existing().workerId)).data.linkedUid == request.auth.uid &&
                           get(/databases/$(database)/documents/shops/$(existing().shopId)/workers/$(existing().workerId)).data.accountStatus == 'ACTIVE' &&
-                          get(/databases/$(database)/documents/shops/$(existing().shopId)/workers/$(existing().workerId)).data.canEditProfile == true &&
+                          (get(/databases/$(database)/documents/shops/$(existing().shopId)/workers/$(existing().workerId)).data.canEditProfile == true || isShopAdmin(existing().shopId)) &&
                           incoming().diff(existing()).affectedKeys().hasOnly(['workerUsername', 'workerEmail', 'passcodeHash', 'updatedAt']))
                        );
 
-      allow delete: if isSignedIn() && isValidId(inviteCode) && existing().ownerId == request.auth.uid;
+      allow delete: if isSignedIn() && isValidId(inviteCode) &&
+                       (existing().ownerId == request.auth.uid ||
+                        (isShopAdmin(existing().shopId) && (!('hasAdminAccess' in existing()) || existing().hasAdminAccess == false)));
     }
 
     match /shops/{shopId} {
@@ -317,7 +381,7 @@ service cloud.firestore {
                        incoming().ownerId == request.auth.uid &&
                        request.auth.uid in incoming().memberUids &&
                        incoming().keys().hasAll(['ownerId', 'memberUids', 'name', 'adminPinHash', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['ownerId', 'memberUids', 'name', 'adminPinHash', 'lastInviteCode', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['ownerId', 'memberUids', 'adminUids', 'adminEmails', 'name', 'adminPinHash', 'lastInviteCode', 'createdAt', 'updatedAt']) &&
                        isValidShop(incoming());
 
       allow update: if isSignedIn() &&
@@ -327,7 +391,7 @@ service cloud.firestore {
                        incoming().createdAt == existing().createdAt &&
                        (
                          (existing().ownerId == request.auth.uid &&
-                          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'adminPinHash', 'memberUids', 'updatedAt'])) ||
+                          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'adminPinHash', 'memberUids', 'adminUids', 'adminEmails', 'updatedAt'])) ||
                          ('lastInviteCode' in incoming() &&
                           isValidId(incoming().lastInviteCode) &&
                           exists(/databases/$(database)/documents/invites/$(incoming().lastInviteCode)) &&
@@ -336,7 +400,17 @@ service cloud.firestore {
                           incoming().memberUids.size() >= existing().memberUids.size() &&
                           incoming().memberUids.size() <= existing().memberUids.size() + 1 &&
                           request.auth.uid in incoming().memberUids &&
-                          incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'lastInviteCode', 'updatedAt']))
+                          (
+                            incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'lastInviteCode', 'updatedAt']) ||
+                            (inviteGrantsAdmin(shopId, incoming().lastInviteCode) &&
+                             'adminUids' in incoming() &&
+                             request.auth.uid in incoming().adminUids &&
+                             (!('adminUids' in existing())
+                               ? incoming().adminUids.size() <= 2
+                               : (incoming().adminUids.hasAll(existing().adminUids) &&
+                                  incoming().adminUids.size() <= existing().adminUids.size() + 1)) &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'adminUids', 'lastInviteCode', 'updatedAt']))
+                          ))
                        );
 
       allow delete: if isSignedIn() && isValidId(shopId) && existing().ownerId == request.auth.uid;
@@ -352,7 +426,7 @@ service cloud.firestore {
                          incoming().keys().hasOnly(['shopId', 'ownerId', 'memberUids', 'name', 'locationType', 'description', 'createdAt', 'updatedAt']) &&
                          isShopMemberByParent(shopId) &&
                          incoming().ownerId == parentShopOwner(shopId) &&
-                         (incoming().ownerId == request.auth.uid || workerHasPerm(shopId, 'canAddStock'));
+                         (incoming().ownerId == request.auth.uid || isShopAdminByParent(shopId) || workerHasPerm(shopId, 'canAddStock'));
 
         allow update: if isSignedIn() &&
                          isValidId(locationId) &&
@@ -364,11 +438,11 @@ service cloud.firestore {
                          (
                            (existing().ownerId == request.auth.uid &&
                             incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'memberUids', 'updatedAt'])) ||
-                           (workerHasPerm(shopId, 'canEditStock') &&
+                           ((isShopAdmin(shopId) || workerHasPerm(shopId, 'canEditStock')) &&
                             incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'updatedAt']))
                          );
 
-        allow delete: if isSignedIn() && isValidId(locationId) && (existing().ownerId == request.auth.uid || workerHasPerm(shopId, 'canDelete'));
+        allow delete: if isSignedIn() && isValidId(locationId) && (existing().ownerId == request.auth.uid || isShopAdmin(shopId) || workerHasPerm(shopId, 'canDelete'));
       }
 
       match /items/{itemId} {
@@ -382,7 +456,7 @@ service cloud.firestore {
                          incoming().keys().hasOnly(['shopId', 'ownerId', 'memberUids', 'locationId', 'locationName', 'name', 'brand', 'category', 'quantity', 'costPrice', 'defaultSellingPrice', 'lowStockThreshold', 'createdAt', 'updatedAt']) &&
                          isShopMemberByParent(shopId) &&
                          incoming().ownerId == parentShopOwner(shopId) &&
-                         (incoming().ownerId == request.auth.uid || workerHasPerm(shopId, 'canAddStock'));
+                         (incoming().ownerId == request.auth.uid || isShopAdminByParent(shopId) || workerHasPerm(shopId, 'canAddStock'));
 
         allow update: if isSignedIn() &&
                          isValidId(itemId) &&
@@ -394,13 +468,13 @@ service cloud.firestore {
                          (
                            (existing().ownerId == request.auth.uid &&
                             incoming().diff(existing()).affectedKeys().hasOnly(['locationId', 'locationName', 'name', 'brand', 'category', 'quantity', 'costPrice', 'defaultSellingPrice', 'lowStockThreshold', 'memberUids', 'updatedAt'])) ||
-                           (workerHasPerm(shopId, 'canEditStock') &&
+                           ((isShopAdmin(shopId) || workerHasPerm(shopId, 'canEditStock')) &&
                             incoming().diff(existing()).affectedKeys().hasOnly(['locationId', 'locationName', 'name', 'brand', 'category', 'quantity', 'costPrice', 'defaultSellingPrice', 'lowStockThreshold', 'updatedAt'])) ||
                            (workerHasPerm(shopId, 'canSell') &&
                             incoming().diff(existing()).affectedKeys().hasOnly(['quantity', 'updatedAt']))
                          );
 
-        allow delete: if isSignedIn() && isValidId(itemId) && (existing().ownerId == request.auth.uid || workerHasPerm(shopId, 'canDelete'));
+        allow delete: if isSignedIn() && isValidId(itemId) && (existing().ownerId == request.auth.uid || isShopAdmin(shopId) || workerHasPerm(shopId, 'canDelete'));
       }
 
       match /sales/{saleId} {
@@ -414,7 +488,7 @@ service cloud.firestore {
                          incoming().keys().hasOnly(['shopId', 'ownerId', 'memberUids', 'locationId', 'locationName', 'locationType', 'itemId', 'itemName', 'quantity', 'unitCostPrice', 'unitSellingPrice', 'totalAmount', 'profitAmount', 'paymentMethod', 'customerName', 'creditId', 'workerId', 'workerName', 'saleEpochMillis', 'createdAt', 'updatedAt']) &&
                          isShopMemberByParent(shopId) &&
                          incoming().ownerId == parentShopOwner(shopId) &&
-                         (incoming().ownerId == request.auth.uid || workerHasPerm(shopId, 'canSell'));
+                         (incoming().ownerId == request.auth.uid || isShopAdminByParent(shopId) || workerHasPerm(shopId, 'canSell'));
 
         allow update: if isSignedIn() &&
                          isValidId(saleId) &&
@@ -425,7 +499,7 @@ service cloud.firestore {
                          incoming().createdAt == existing().createdAt &&
                          incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']);
 
-        allow delete: if isSignedIn() && isValidId(saleId) && (existing().ownerId == request.auth.uid || workerHasPerm(shopId, 'canDelete'));
+        allow delete: if isSignedIn() && isValidId(saleId) && (existing().ownerId == request.auth.uid || isShopAdmin(shopId) || workerHasPerm(shopId, 'canDelete'));
       }
 
       match /credits/{creditId} {
@@ -439,7 +513,7 @@ service cloud.firestore {
                          incoming().keys().hasOnly(['shopId', 'ownerId', 'memberUids', 'creditDirection', 'personName', 'itemName', 'quantity', 'totalAmount', 'paidAmount', 'status', 'notes', 'saleId', 'workerId', 'workerName', 'creditEpochMillis', 'createdAt', 'updatedAt']) &&
                          isShopMemberByParent(shopId) &&
                          incoming().ownerId == parentShopOwner(shopId) &&
-                         (incoming().ownerId == request.auth.uid || workerHasPerm(shopId, 'canAddCredit') || workerHasPerm(shopId, 'canSell'));
+                         (incoming().ownerId == request.auth.uid || isShopAdminByParent(shopId) || workerHasPerm(shopId, 'canAddCredit') || workerHasPerm(shopId, 'canSell'));
 
         allow update: if isSignedIn() &&
                          isValidId(creditId) &&
@@ -451,13 +525,15 @@ service cloud.firestore {
                          (
                            (existing().ownerId == request.auth.uid &&
                             incoming().diff(existing()).affectedKeys().hasOnly(['quantity', 'totalAmount', 'paidAmount', 'status', 'notes', 'creditEpochMillis', 'memberUids', 'updatedAt'])) ||
+                           (isShopAdmin(shopId) &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['quantity', 'totalAmount', 'paidAmount', 'status', 'notes', 'creditEpochMillis', 'updatedAt'])) ||
                            (workerHasPerm(shopId, 'canRecordPayment') &&
                             incoming().diff(existing()).affectedKeys().hasOnly(['paidAmount', 'status', 'notes', 'updatedAt'])) ||
                            (workerHasPerm(shopId, 'canIncreaseCredit') &&
                             incoming().diff(existing()).affectedKeys().hasOnly(['quantity', 'totalAmount', 'status', 'notes', 'creditEpochMillis', 'updatedAt']))
                          );
 
-        allow delete: if isSignedIn() && isValidId(creditId) && (existing().ownerId == request.auth.uid || workerHasPerm(shopId, 'canDelete'));
+        allow delete: if isSignedIn() && isValidId(creditId) && (existing().ownerId == request.auth.uid || isShopAdmin(shopId) || workerHasPerm(shopId, 'canDelete'));
       }
 
       match /workers/{workerId} {
@@ -468,9 +544,10 @@ service cloud.firestore {
                          isValidId(workerId) &&
                          isValidWorker(incoming(), shopId) &&
                          incoming().keys().hasAll(['shopId', 'ownerId', 'memberUids', 'fullName', 'username', 'passcodeHash', 'roleTitle', 'accountStatus', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['shopId', 'ownerId', 'memberUids', 'fullName', 'username', 'email', 'passcodeHash', 'roleTitle', 'phone', 'accountStatus', 'linkedUid', 'canSell', 'canAddStock', 'canEditStock', 'canAddCredit', 'canIncreaseCredit', 'canRecordPayment', 'canDelete', 'canViewReports', 'canEditProfile', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['shopId', 'ownerId', 'memberUids', 'fullName', 'username', 'email', 'passcodeHash', 'roleTitle', 'phone', 'accountStatus', 'linkedUid', 'canSell', 'canAddStock', 'canEditStock', 'canAddCredit', 'canIncreaseCredit', 'canRecordPayment', 'canDelete', 'canViewReports', 'canEditProfile', 'hasAdminAccess', 'createdAt', 'updatedAt']) &&
                          isShopMemberByParent(shopId) &&
-                         incoming().ownerId == request.auth.uid;
+                         incoming().ownerId == parentShopOwner(shopId) &&
+                         (incoming().ownerId == request.auth.uid || (isShopAdminByParent(shopId) && (!('hasAdminAccess' in incoming()) || incoming().hasAdminAccess == false)));
 
         allow update: if isSignedIn() &&
                          isValidId(workerId) &&
@@ -480,7 +557,11 @@ service cloud.firestore {
                          incoming().createdAt == existing().createdAt &&
                          (
                            (existing().ownerId == request.auth.uid &&
-                            incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'username', 'email', 'passcodeHash', 'roleTitle', 'phone', 'accountStatus', 'linkedUid', 'canSell', 'canAddStock', 'canEditStock', 'canAddCredit', 'canIncreaseCredit', 'canRecordPayment', 'canDelete', 'canViewReports', 'canEditProfile', 'memberUids', 'updatedAt'])) ||
+                            incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'username', 'email', 'passcodeHash', 'roleTitle', 'phone', 'accountStatus', 'linkedUid', 'canSell', 'canAddStock', 'canEditStock', 'canAddCredit', 'canIncreaseCredit', 'canRecordPayment', 'canDelete', 'canViewReports', 'canEditProfile', 'hasAdminAccess', 'memberUids', 'updatedAt'])) ||
+                           (isShopAdmin(shopId) &&
+                            (!('hasAdminAccess' in existing()) || existing().hasAdminAccess == false) &&
+                            (!('hasAdminAccess' in incoming()) || incoming().hasAdminAccess == false) &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'username', 'email', 'roleTitle', 'phone', 'accountStatus', 'canSell', 'canAddStock', 'canEditStock', 'canAddCredit', 'canIncreaseCredit', 'canRecordPayment', 'canDelete', 'canViewReports', 'canEditProfile', 'updatedAt'])) ||
                            (isShopMemberRead(shopId) &&
                             incoming().linkedUid == request.auth.uid &&
                             (
@@ -497,12 +578,13 @@ service cloud.firestore {
                            (isShopMemberRead(shopId) &&
                             existing().linkedUid == request.auth.uid &&
                             existing().accountStatus == 'ACTIVE' &&
-                            'canEditProfile' in existing() &&
-                            existing().canEditProfile == true &&
+                            (('canEditProfile' in existing() && existing().canEditProfile == true) || isShopAdmin(shopId)) &&
                             incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'username', 'email', 'phone', 'passcodeHash', 'updatedAt']))
                          );
 
-        allow delete: if isSignedIn() && isValidId(workerId) && existing().ownerId == request.auth.uid;
+        allow delete: if isSignedIn() && isValidId(workerId) &&
+                         (existing().ownerId == request.auth.uid ||
+                          (isShopAdmin(shopId) && (!('hasAdminAccess' in existing()) || existing().hasAdminAccess == false)));
       }
 
       match /tasks/{taskId} {
@@ -515,7 +597,8 @@ service cloud.firestore {
                          incoming().keys().hasAll(['shopId', 'ownerId', 'memberUids', 'title', 'assignedWorkerId', 'assignedWorkerName', 'priority', 'status', 'dueEpochMillis', 'createdAt', 'updatedAt']) &&
                          incoming().keys().hasOnly(['shopId', 'ownerId', 'memberUids', 'title', 'description', 'assignedWorkerId', 'assignedWorkerName', 'priority', 'status', 'dueEpochMillis', 'createdAt', 'updatedAt']) &&
                          isShopMemberByParent(shopId) &&
-                         incoming().ownerId == request.auth.uid;
+                         incoming().ownerId == parentShopOwner(shopId) &&
+                         isShopAdminByParent(shopId);
 
         allow update: if isSignedIn() &&
                          isValidId(taskId) &&
@@ -527,11 +610,13 @@ service cloud.firestore {
                          (
                            (existing().ownerId == request.auth.uid &&
                             incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'assignedWorkerId', 'assignedWorkerName', 'priority', 'status', 'dueEpochMillis', 'memberUids', 'updatedAt'])) ||
+                           (isShopAdmin(shopId) &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'assignedWorkerId', 'assignedWorkerName', 'priority', 'status', 'dueEpochMillis', 'updatedAt'])) ||
                            (existing().status != 'COMPLETED' &&
                             incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
                          );
 
-        allow delete: if isSignedIn() && isValidId(taskId) && existing().ownerId == request.auth.uid;
+        allow delete: if isSignedIn() && isValidId(taskId) && (existing().ownerId == request.auth.uid || isShopAdmin(shopId));
       }
 
       match /attendance/{attendanceId} {
@@ -556,33 +641,48 @@ service cloud.firestore {
                          (
                            (existing().ownerId == request.auth.uid &&
                             incoming().diff(existing()).affectedKeys().hasOnly(['checkOutMillis', 'status', 'note', 'memberUids', 'updatedAt'])) ||
+                           (isShopAdmin(shopId) &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['checkOutMillis', 'status', 'note', 'updatedAt'])) ||
                            (existing().status == 'CLOCKED_IN' &&
                             incoming().diff(existing()).affectedKeys().hasOnly(['checkOutMillis', 'status', 'note', 'updatedAt']))
                          );
 
-        allow delete: if isSignedIn() && isValidId(attendanceId) && existing().ownerId == request.auth.uid;
+        allow delete: if isSignedIn() && isValidId(attendanceId) && (existing().ownerId == request.auth.uid || isShopAdmin(shopId));
       }
 
       match /activities/{activityId} {
-        allow get: if isSignedIn() && isValidId(activityId) && existing().ownerId == request.auth.uid;
-        allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+        allow get: if isSignedIn() && isValidId(activityId) &&
+                      (existing().ownerId == request.auth.uid ||
+                       ('adminUids' in existing() && request.auth.uid in existing().adminUids));
+        allow list: if isSignedIn() &&
+                       (resource.data.ownerId == request.auth.uid ||
+                        ('adminUids' in resource.data && request.auth.uid in resource.data.adminUids));
 
         allow create: if isSignedIn() &&
                          isValidId(activityId) &&
                          isValidActivity(incoming(), shopId) &&
                          incoming().keys().hasAll(['shopId', 'ownerId', 'memberUids', 'actorId', 'actorName', 'actionType', 'summary', 'amount', 'eventEpochMillis', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['shopId', 'ownerId', 'memberUids', 'actorId', 'actorName', 'actionType', 'summary', 'locationName', 'amount', 'eventEpochMillis', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['shopId', 'ownerId', 'memberUids', 'adminUids', 'actorId', 'actorName', 'actionType', 'summary', 'locationName', 'amount', 'eventEpochMillis', 'approvalStatus', 'reviewedBy', 'reviewedAtMillis', 'targetCollection', 'targetId', 'secondaryId', 'itemId', 'quantityDelta', 'amountDelta', 'previousQuantity', 'previousCostPrice', 'previousSellingPrice', 'previousName', 'secondaryExisted', 'createdAt', 'updatedAt']) &&
                          isShopMemberByParent(shopId) &&
                          incoming().ownerId == parentShopOwner(shopId);
 
         allow update: if isSignedIn() &&
                          isValidId(activityId) &&
                          isValidActivity(incoming(), shopId) &&
-                         existing().ownerId == request.auth.uid &&
                          incoming().ownerId == existing().ownerId &&
                          incoming().shopId == existing().shopId &&
                          incoming().createdAt == existing().createdAt &&
-                         incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']);
+                         (
+                           !incoming().diff(existing()).affectedKeys().hasAny(['approvalStatus']) ||
+                           ((!('approvalStatus' in existing()) || existing().approvalStatus == 'PENDING') &&
+                            incoming().approvalStatus in ['ACCEPTED', 'DISACCEPTED'])
+                         ) &&
+                         (
+                           (existing().ownerId == request.auth.uid &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'adminUids', 'approvalStatus', 'reviewedBy', 'reviewedAtMillis', 'updatedAt'])) ||
+                           (isShopAdmin(shopId) &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['approvalStatus', 'reviewedBy', 'reviewedAtMillis', 'updatedAt']))
+                         );
 
         allow delete: if isSignedIn() && isValidId(activityId) && existing().ownerId == request.auth.uid;
       }

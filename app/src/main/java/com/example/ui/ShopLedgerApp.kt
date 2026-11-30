@@ -1,22 +1,33 @@
 package com.example.ui
 
+import android.Manifest
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -25,11 +36,14 @@ import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Assessment
 import androidx.compose.material.icons.filled.Badge
+import androidx.compose.material.icons.filled.Cancel
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.PointOfSale
 import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.outlined.AccountBalanceWallet
@@ -38,14 +52,19 @@ import androidx.compose.material.icons.outlined.Groups
 import androidx.compose.material.icons.outlined.Inventory2
 import androidx.compose.material.icons.outlined.PointOfSale
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
@@ -59,6 +78,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -91,12 +111,19 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.R
+import com.example.data.ActivityLog
+import com.example.data.ApprovalStatus
 import com.example.data.ShopRepository
+import com.example.data.StaffSession
 import com.example.data.UiState
+import com.example.ui.theme.EmeraldSuccess
+import com.example.ui.theme.MonoFontFamily
 import com.example.util.AppLabels
 import com.example.util.EthiopianCalendar
 import com.example.util.ExportResult
+import com.example.util.NotificationHelper
 import com.example.util.ReportExporter
+import com.example.util.formatEtb
 import com.example.viewmodel.ShopViewModel
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
@@ -175,7 +202,25 @@ fun ShopLedgerApp(
 
     var showStaffSwitchDialog by remember { mutableStateOf(false) }
     var showJoinShopDialog by remember { mutableStateOf(false) }
+    var showNotificationsSheet by remember { mutableStateOf(false) }
     var openTeamSignal by remember { mutableStateOf(0) }
+    var askedNotificationPermission by remember { mutableStateOf(false) }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { /* Permission granted or declined cleanly */ }
+
+    LaunchedEffect(isSessionUnlocked, staffSession.isAdminSession) {
+        if (isSessionUnlocked && staffSession.isAdminSession && !askedNotificationPermission) {
+            askedNotificationPermission = true
+            NotificationHelper.ensureChannel(context)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                !NotificationHelper.hasNotificationPermission(context)
+            ) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
 
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
@@ -422,6 +467,30 @@ fun ShopLedgerApp(
                         }
                     },
                     actions = {
+                        if (!isProfileSettingsRoute && staffSession.isAdminSession) {
+                            val pendingCount = remember(activities) {
+                                activities.count { it.parsedApprovalStatus == ApprovalStatus.PENDING }
+                            }
+                            IconButton(
+                                onClick = { showNotificationsSheet = true },
+                                modifier = Modifier.testTag("notifications_bell_button")
+                            ) {
+                                BadgedBox(
+                                    badge = {
+                                        if (pendingCount > 0) {
+                                            Badge {
+                                                Text(if (pendingCount > 99) "99+" else pendingCount.toString())
+                                            }
+                                        }
+                                    }
+                                ) {
+                                    Icon(
+                                        Icons.Default.Notifications,
+                                        contentDescription = if (isAmharic) "ማሳወቂያዎች" else "Notifications"
+                                    )
+                                }
+                            }
+                        }
                         if (!isProfileSettingsRoute && staffSession.isAccessEnabled) {
                             IconButton(
                                 onClick = { openProfileSettings() },
@@ -722,6 +791,7 @@ fun ShopLedgerApp(
                                 }
                             }
                             composable(MainTab.ACTIVITY.route) {
+                                val isPrimaryOwner = shop.ownerId == currentUserId && staffSession is StaffSession.Admin
                                 ActivityTeamScreen(
                                     shop = shop,
                                     activities = activities,
@@ -729,6 +799,7 @@ fun ShopLedgerApp(
                                     attendance = attendance,
                                     workers = workers,
                                     staffSession = staffSession,
+                                    isPrimaryOwner = isPrimaryOwner,
                                     labels = labels,
                                     isBusy = isBusy,
                                     isDarkTheme = isDarkTheme,
@@ -737,11 +808,20 @@ fun ShopLedgerApp(
                                     onOpenProfileSettings = { openProfileSettings() },
                                     onOpenStaffSwitch = { showStaffSwitchDialog = true },
                                     onOpenJoinShop = { showJoinShopDialog = true },
+                                    onReviewActivity = { log, accept ->
+                                        viewModel.reviewActivity(shop, log, accept)
+                                    },
                                     onUpdateShopSettings = { name, pin ->
                                         viewModel.updateShopSettings(shop, name, pin)
                                     },
-                                    onAddWorker = { fullName, user, email, pass, role, phone, onInv ->
-                                        viewModel.addWorker(shop, fullName, user, email, pass, role, phone, onInv)
+                                    onAddWorker = { fullName, user, email, pass, role, phone, grantAdmin, onInv, onErr ->
+                                        viewModel.addWorker(shop, fullName, user, email, pass, role, phone, grantAdmin, onInv, onErr)
+                                    },
+                                    onGrantAdminByEmail = { email, name, pass, onDone, onErr ->
+                                        viewModel.grantAdminByEmail(shop, email, name, pass, workers, onDone, onErr)
+                                    },
+                                    onSetWorkerAdminAccess = { w, enable ->
+                                        viewModel.setWorkerAdminAccess(shop, w, enable)
                                     },
                                     onToggleWorkerStatus = { viewModel.toggleWorkerStatus(shop, it) },
                                     onUpdateWorkerPermissions = { w, updated ->
@@ -761,12 +841,14 @@ fun ShopLedgerApp(
                                 )
                             }
                             composable(ROUTE_PROFILE_SETTINGS) {
+                                val isPrimaryOwner = shop.ownerId == currentUserId && staffSession is StaffSession.Admin
                                 ProfileSettingsScreen(
                                     shop = shop,
                                     userProfile = userProfile,
                                     signedInEmail = signedInEmail,
                                     workers = workers,
                                     staffSession = staffSession,
+                                    isPrimaryOwner = isPrimaryOwner,
                                     labels = labels,
                                     isDarkTheme = isDarkTheme,
                                     isBusy = isBusy,
@@ -786,10 +868,24 @@ fun ShopLedgerApp(
                                     onUpdateWorkerPermissions = { w, updated ->
                                         viewModel.updateWorkerPermissions(shop, w, updated)
                                     },
+                                    onSetWorkerAdminAccess = { w, enable ->
+                                        viewModel.setWorkerAdminAccess(shop, w, enable)
+                                    },
+                                    onGrantAdminByEmail = { email, name, pass, onDone, onErr ->
+                                        viewModel.grantAdminByEmail(shop, email, name, pass, workers, onDone, onErr)
+                                    },
                                     onDeleteWorker = { viewModel.deleteWorker(shop, it) },
                                     onGenerateInvite = { w, onCode -> viewModel.generateInvite(shop, w, onCode) },
-                                    onResetAllShopData = { includeWorkers, onDone ->
-                                        viewModel.resetAllShopData(shop, includeWorkers, onDone)
+                                    onVerifyAndResetAllShopData = { emailInput, passInput, includeWorkers, onErr, onDone ->
+                                        viewModel.verifyAndResetShopData(
+                                            shop = shop,
+                                            userProfile = userProfile,
+                                            emailInput = emailInput,
+                                            passwordInput = passInput,
+                                            includeWorkers = includeWorkers,
+                                            onError = onErr,
+                                            onDone = onDone
+                                        )
                                     },
                                     onLockToLoginScreen = { viewModel.lockAppSession() },
                                     onOpenStaffSwitch = { showStaffSwitchDialog = true },
@@ -844,6 +940,16 @@ fun ShopLedgerApp(
         )
     }
 
+    if (showNotificationsSheet && staffSession.isAdminSession && shop != null) {
+        WorkerNotificationsSheet(
+            activities = activities,
+            isAmharic = isAmharic,
+            isBusy = isBusy,
+            onDismiss = { showNotificationsSheet = false },
+            onReviewActivity = { log, accept -> viewModel.reviewActivity(shop, log, accept) }
+        )
+    }
+
     lastExportResult?.let { exportRes ->
         val locationNote = if (exportRes.savedToDownloads) {
             "Downloads/ShopLedger/${exportRes.fileName}"
@@ -892,5 +998,278 @@ fun ShopLedgerApp(
                 }
             }
         )
+    }
+}
+
+private enum class NotificationFilter { PENDING, ALL, REVIEWED }
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun WorkerNotificationsSheet(
+    activities: List<ActivityLog>,
+    isAmharic: Boolean,
+    isBusy: Boolean,
+    onDismiss: () -> Unit,
+    onReviewActivity: (ActivityLog, Boolean) -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var filter by remember { mutableStateOf(NotificationFilter.ALL) }
+
+    val sorted = remember(activities) {
+        activities.sortedByDescending { it.eventEpochMillis }
+    }
+    val pendingCount = remember(sorted) {
+        sorted.count { it.parsedApprovalStatus == ApprovalStatus.PENDING }
+    }
+    val filtered = remember(sorted, filter) {
+        when (filter) {
+            NotificationFilter.PENDING -> sorted.filter { it.parsedApprovalStatus == ApprovalStatus.PENDING }
+            NotificationFilter.REVIEWED -> sorted.filter { it.parsedApprovalStatus != ApprovalStatus.PENDING }
+            NotificationFilter.ALL -> sorted
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 280.dp, max = 640.dp)
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 20.dp)
+                .testTag("notifications_bottom_sheet"),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (isAmharic) "የሰራተኞች ማሳወቂያ (Notifications)" else "Worker Notifications",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = if (isAmharic) {
+                            "ለማረጋገጥ Accept ወይም ገንዘቡንና እቃውን ለመመለስ Disaccept ይጫኑ"
+                        } else {
+                            "Accept to confirm, or Disaccept to revert stock & money"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                if (pendingCount > 0) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text(
+                            text = if (isAmharic) "$pendingCount በመጠባበቅ ላይ" else "$pendingCount Pending",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilterChip(
+                    selected = filter == NotificationFilter.ALL,
+                    onClick = { filter = NotificationFilter.ALL },
+                    label = { Text(if (isAmharic) "ሁሉም (${sorted.size})" else "All (${sorted.size})") },
+                    modifier = Modifier.testTag("notif_filter_all")
+                )
+                FilterChip(
+                    selected = filter == NotificationFilter.PENDING,
+                    onClick = { filter = NotificationFilter.PENDING },
+                    label = { Text(if (isAmharic) "ያልተረጋገጡ ($pendingCount)" else "Pending ($pendingCount)") },
+                    modifier = Modifier.testTag("notif_filter_pending")
+                )
+                FilterChip(
+                    selected = filter == NotificationFilter.REVIEWED,
+                    onClick = { filter = NotificationFilter.REVIEWED },
+                    label = { Text(if (isAmharic) "የታዩ" else "Reviewed") },
+                    modifier = Modifier.testTag("notif_filter_reviewed")
+                )
+            }
+
+            if (filtered.isEmpty()) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+                ) {
+                    Text(
+                        text = if (isAmharic) {
+                            "ምንም ማሳወቂያ የለም። ሰራተኞች ሽያጭ፣ ስቶር ወይም ክሬዲት ሲመዘግቡ እዚህ ይታያል።"
+                        } else {
+                            "No notifications yet. Worker sales, stock updates, and credits appear here live."
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(16.dp)
+                    )
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentPadding = PaddingValues(bottom = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    items(filtered.take(80), key = { "notif_${it.id}" }) { log ->
+                        ActivityApprovalCard(
+                            log = log,
+                            isAmharic = isAmharic,
+                            isBusy = isBusy,
+                            onAccept = { onReviewActivity(log, true) },
+                            onDisaccept = { onReviewActivity(log, false) }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ActivityApprovalCard(
+    log: ActivityLog,
+    isAmharic: Boolean,
+    isBusy: Boolean,
+    onAccept: () -> Unit,
+    onDisaccept: () -> Unit
+) {
+    val status = log.parsedApprovalStatus
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("activity_card_${log.id}"),
+        colors = CardDefaults.cardColors(
+            containerColor = when (status) {
+                ApprovalStatus.PENDING -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.25f)
+                ApprovalStatus.DISACCEPTED -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.22f)
+                ApprovalStatus.ACCEPTED -> MaterialTheme.colorScheme.surface
+            }
+        )
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.Top
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = log.summary,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "${log.actorName} • ${EthiopianCalendar.formatDate(log.eventEpochMillis, isAmharic)} • ${EthiopianCalendar.formatTimeWithSeconds(log.eventEpochMillis)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                if (log.amount > 0.0) {
+                    Text(
+                        text = formatEtb(log.amount, isAmharic),
+                        style = MaterialTheme.typography.labelLarge.copy(fontFamily = MonoFontFamily),
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    color = when (status) {
+                        ApprovalStatus.PENDING -> MaterialTheme.colorScheme.secondaryContainer
+                        ApprovalStatus.ACCEPTED -> MaterialTheme.colorScheme.primaryContainer
+                        ApprovalStatus.DISACCEPTED -> MaterialTheme.colorScheme.errorContainer
+                    },
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    val statusText = when (status) {
+                        ApprovalStatus.PENDING -> if (isAmharic) "ማረጋገጫ ይጠብቃል" else "Pending Review"
+                        ApprovalStatus.ACCEPTED -> {
+                            val by = log.reviewedBy?.takeIf { it.isNotBlank() }
+                            if (isAmharic) {
+                                if (by != null) "ተቀባይነት አግኝቷል ✓ ($by)" else "ተቀባይነት አግኝቷል ✓"
+                            } else {
+                                if (by != null) "Accepted ✓ • $by" else "Accepted ✓"
+                            }
+                        }
+                        ApprovalStatus.DISACCEPTED -> {
+                            val by = log.reviewedBy?.takeIf { it.isNotBlank() }
+                            if (isAmharic) {
+                                if (by != null) "ተመልሷል / Disaccepted ↺ ($by)" else "ተመልሷል / Disaccepted ↺"
+                            } else {
+                                if (by != null) "Disaccepted & Reverted ↺ • $by" else "Disaccepted & Reverted ↺"
+                            }
+                        }
+                    }
+                    Text(
+                        text = statusText,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = when (status) {
+                            ApprovalStatus.PENDING -> MaterialTheme.colorScheme.onSecondaryContainer
+                            ApprovalStatus.ACCEPTED -> EmeraldSuccess
+                            ApprovalStatus.DISACCEPTED -> MaterialTheme.colorScheme.error
+                        },
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+            }
+
+            if (status == ApprovalStatus.PENDING) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onDisaccept,
+                        enabled = !isBusy,
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                        modifier = Modifier
+                            .weight(1f)
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("activity_disaccept_${log.id}")
+                    ) {
+                        Icon(Icons.Default.Cancel, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.size(4.dp))
+                        Text(if (isAmharic) "Disaccept (መልስ)" else "Disaccept")
+                    }
+                    Button(
+                        onClick = onAccept,
+                        enabled = !isBusy,
+                        modifier = Modifier
+                            .weight(1f)
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("activity_accept_${log.id}")
+                    ) {
+                        Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.size(4.dp))
+                        Text(if (isAmharic) "Accept (ተቀበል)" else "Accept")
+                    }
+                }
+            }
+        }
     }
 }

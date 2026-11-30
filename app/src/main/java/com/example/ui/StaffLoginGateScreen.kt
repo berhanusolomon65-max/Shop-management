@@ -273,7 +273,7 @@ fun StaffLoginGateScreen(
                             },
                             label = {
                                 Text(
-                                    if (isAmharic) "ኢሜይል ወይም Username" else "Email or Username"
+                                    if (isAmharic) "ስም፣ ኢሜይል ወይም Username" else "Name, Email, or Username"
                                 )
                             },
                             leadingIcon = {

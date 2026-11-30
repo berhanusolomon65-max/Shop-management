@@ -20,6 +20,7 @@ enum class AccountStatus { ACTIVE, INACTIVE }
 enum class TaskPriority { LOW, MEDIUM, HIGH }
 enum class TaskStatus { PENDING, IN_PROGRESS, COMPLETED }
 enum class AttendanceStatus { CLOCKED_IN, CLOCKED_OUT }
+enum class ApprovalStatus { PENDING, ACCEPTED, DISACCEPTED }
 
 @Keep
 @IgnoreExtraProperties
@@ -51,12 +52,17 @@ data class Shop(
     @DocumentId val id: String = "",
     val ownerId: String = "",
     val memberUids: List<String> = emptyList(),
+    val adminUids: List<String> = emptyList(),
+    val adminEmails: List<String> = emptyList(),
     val name: String = "My Shop",
     val adminPinHash: String = "",
     val lastInviteCode: String? = null,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
-)
+) {
+    val effectiveAdminUids: List<String>
+        get() = (listOf(ownerId) + adminUids).filter { it.isNotBlank() }.distinct()
+}
 
 @Keep
 @IgnoreExtraProperties
@@ -69,6 +75,7 @@ data class ShopInvite(
     val workerUsername: String = "",
     val workerEmail: String? = null,
     val passcodeHash: String = "",
+    val hasAdminAccess: Boolean = false,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 )
@@ -196,6 +203,7 @@ data class WorkerAccount(
     val canDelete: Boolean = false,
     val canViewReports: Boolean = false,
     val canEditProfile: Boolean = false,
+    val hasAdminAccess: Boolean = false,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 ) {
@@ -255,6 +263,7 @@ data class ActivityLog(
     val shopId: String = "",
     val ownerId: String = "",
     val memberUids: List<String> = emptyList(),
+    val adminUids: List<String> = emptyList(),
     val actorId: String = "",
     val actorName: String = "",
     val actionType: String = "",
@@ -262,9 +271,33 @@ data class ActivityLog(
     val locationName: String? = null,
     val amount: Double = 0.0,
     val eventEpochMillis: Long = 0L,
+    val approvalStatus: String = ApprovalStatus.ACCEPTED.name,
+    val reviewedBy: String? = null,
+    val reviewedAtMillis: Long? = null,
+    val targetCollection: String? = null,
+    val targetId: String? = null,
+    val secondaryId: String? = null,
+    val itemId: String? = null,
+    val quantityDelta: Long? = null,
+    val amountDelta: Double? = null,
+    val previousQuantity: Long? = null,
+    val previousCostPrice: Double? = null,
+    val previousSellingPrice: Double? = null,
+    val previousName: String? = null,
+    val secondaryExisted: Boolean? = null,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
-)
+) {
+    val parsedApprovalStatus: ApprovalStatus
+        get() = enumValues<ApprovalStatus>().firstOrNull { it.name == approvalStatus } ?: ApprovalStatus.ACCEPTED
+
+    val isReversibleAction: Boolean
+        get() = actionType in setOf(
+            "SALE_CASH", "SALE_CREDIT",
+            "CREDIT_NEW", "CREDIT_PAYMENT", "CREDIT_ADD_MORE",
+            "STOCK_ADD", "STOCK_EDIT", "STOCK_TRANSFER"
+        )
+}
 
 sealed class StaffSession {
     data class Admin(val uid: String, val displayName: String) : StaffSession()
@@ -283,7 +316,7 @@ sealed class StaffSession {
         }
 
     val isAdminSession: Boolean
-        get() = this is Admin
+        get() = this is Admin || (this is Worker && worker.parsedStatus == AccountStatus.ACTIVE && worker.hasAdminAccess)
 
     val isAccessEnabled: Boolean
         get() = when (this) {

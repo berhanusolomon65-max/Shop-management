@@ -97,6 +97,7 @@ fun ProfileSettingsScreen(
     signedInEmail: String?,
     workers: List<WorkerAccount>,
     staffSession: StaffSession,
+    isPrimaryOwner: Boolean,
     labels: AppLabels,
     isDarkTheme: Boolean,
     isBusy: Boolean,
@@ -124,9 +125,23 @@ fun ProfileSettingsScreen(
     ) -> Unit,
     onToggleWorkerStatus: (WorkerAccount) -> Unit,
     onUpdateWorkerPermissions: (WorkerAccount, WorkerAccount) -> Unit,
+    onSetWorkerAdminAccess: (WorkerAccount, Boolean) -> Unit,
+    onGrantAdminByEmail: (
+        email: String,
+        fullName: String?,
+        password: String?,
+        onDone: (String) -> Unit,
+        onError: (String) -> Unit
+    ) -> Unit,
     onDeleteWorker: (WorkerAccount) -> Unit,
     onGenerateInvite: (WorkerAccount, onCode: (String) -> Unit) -> Unit,
-    onResetAllShopData: (includeWorkers: Boolean, onDone: () -> Unit) -> Unit,
+    onVerifyAndResetAllShopData: (
+        email: String,
+        password: String,
+        includeWorkers: Boolean,
+        onError: (String) -> Unit,
+        onDone: () -> Unit
+    ) -> Unit,
     onLockToLoginScreen: () -> Unit,
     onOpenStaffSwitch: () -> Unit,
     onOpenJoinShop: () -> Unit,
@@ -138,7 +153,7 @@ fun ProfileSettingsScreen(
 
     val context = LocalContext.current
     val isAmharic = labels.isAmharic
-    val isAdmin = staffSession is StaffSession.Admin
+    val isAdmin = staffSession.isAdminSession
     val worker = (staffSession as? StaffSession.Worker)?.worker
     val canEditAccount = staffSession.canEditProfile
 
@@ -166,10 +181,17 @@ fun ProfileSettingsScreen(
 
     var expandedWorkerId by remember { mutableStateOf<String?>(null) }
     var inviteDialogInfo by remember { mutableStateOf<Triple<String, String?, String>?>(null) }
+    var showGrantAdminDialog by remember { mutableStateOf(false) }
+    var grantAdminError by remember { mutableStateOf<String?>(null) }
+
     var showResetConfirmDialog by remember { mutableStateOf(false) }
     var resetIncludeWorkers by remember { mutableStateOf(false) }
+    var resetEmail by remember { mutableStateOf("") }
+    var resetPassword by remember { mutableStateOf("") }
+    var showResetPassword by remember { mutableStateOf(false) }
+    var resetError by remember { mutableStateOf<String?>(null) }
 
-    val hasSavedPassword = if (isAdmin) shop.adminPinHash.isNotBlank() else true
+    val hasSavedPassword = if (worker == null) shop.adminPinHash.isNotBlank() else true
     val passwordValid = newPassword.isBlank() || newPassword.length >= 4
     val initials = initialName.trim()
         .split(Regex("\\s+"))
@@ -343,7 +365,7 @@ fun ProfileSettingsScreen(
                         }
                     }
 
-                    if (!isAdmin) {
+                    if (worker != null && !isAdmin) {
                         Surface(
                             color = if (canEditAccount) {
                                 MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
@@ -386,7 +408,7 @@ fun ProfileSettingsScreen(
                                 )
                             }
                         }
-                    } else {
+                    } else if (worker == null) {
                         Text(
                             text = if (hasSavedPassword) {
                                 if (isAmharic) {
@@ -481,7 +503,7 @@ fun ProfileSettingsScreen(
                         onValueChange = { newPassword = it; justSavedNotice = false },
                         label = {
                             Text(
-                                if (isAdmin) {
+                                if (worker == null) {
                                     if (hasSavedPassword) {
                                         if (isAmharic) "አዲስ የአድሚን ፓስዎርድ (ባዶ ይተዉ ለመጠበቅ)"
                                         else "New Admin Password (blank to keep current)"
@@ -521,7 +543,7 @@ fun ProfileSettingsScreen(
 
                     Button(
                         onClick = {
-                            if (isAdmin) {
+                            if (worker == null) {
                                 onSaveAdminProfile(
                                     displayName.ifBlank { initialName },
                                     email.trim().takeIf { it.isNotBlank() },
@@ -531,7 +553,7 @@ fun ProfileSettingsScreen(
                                     newPassword = ""
                                     justSavedNotice = true
                                 }
-                            } else if (worker != null) {
+                            } else {
                                 onSaveWorkerProfile(
                                     worker,
                                     displayName.ifBlank { worker.fullName },
@@ -772,8 +794,23 @@ fun ProfileSettingsScreen(
             }
         }
 
-        // 5. Admin Workers List & Quick Permissions Directly Inside Settings
+        // 5. Admin Workers List, Co-Admin Privileges & Quick Permissions Directly Inside Settings
         if (isAdmin) {
+            if (isPrimaryOwner) {
+                item {
+                    CoAdminManagementCard(
+                        shop = shop,
+                        workers = workers,
+                        isAmharic = isAmharic,
+                        isBusy = isBusy,
+                        onAddAdminClick = {
+                            grantAdminError = null
+                            showGrantAdminDialog = true
+                        }
+                    )
+                }
+            }
+
             item {
                 Card(
                     modifier = Modifier
@@ -836,6 +873,7 @@ fun ProfileSettingsScreen(
             items(workers, key = { "settings_worker_${it.id}" }) { w ->
                 val isExpanded = expandedWorkerId == w.id
                 val isAccessOn = w.parsedStatus == AccountStatus.ACTIVE
+                val canManageThisWorker = !w.hasAdminAccess || isPrimaryOwner
                 val enabledCount = listOf(
                     w.canSell, w.canAddStock, w.canEditStock, w.canAddCredit,
                     w.canIncreaseCredit, w.canRecordPayment, w.canDelete,
@@ -854,14 +892,35 @@ fun ProfileSettingsScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(10.dp))
-                                .clickable { expandedWorkerId = if (isExpanded) null else w.id }
+                                .clickable(enabled = canManageThisWorker) {
+                                    expandedWorkerId = if (isExpanded) null else w.id
+                                }
                                 .padding(vertical = 4.dp)
                                 .testTag("settings_worker_row_${w.id}"),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(w.fullName, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(w.fullName, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                                    if (w.hasAdminAccess) {
+                                        Surface(
+                                            color = MaterialTheme.colorScheme.primaryContainer,
+                                            shape = RoundedCornerShape(6.dp)
+                                        ) {
+                                            Text(
+                                                text = if (isAmharic) "አድሚን" else "ADMIN",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                }
                                 Text(
                                     text = "@${w.username} • ${w.roleTitle}",
                                     style = MaterialTheme.typography.bodySmall,
@@ -892,14 +951,16 @@ fun ProfileSettingsScreen(
                                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                                     )
                                 }
-                                Icon(
-                                    imageVector = if (isExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                                    contentDescription = "Expand worker"
-                                )
+                                if (canManageThisWorker) {
+                                    Icon(
+                                        imageVector = if (isExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                        contentDescription = "Expand worker"
+                                    )
+                                }
                             }
                         }
 
-                        AnimatedVisibility(visible = isExpanded) {
+                        AnimatedVisibility(visible = isExpanded && canManageThisWorker) {
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 HorizontalDivider()
                                 PermissionSwitchRow(
@@ -914,6 +975,20 @@ fun ProfileSettingsScreen(
                                     testTag = "settings_perm_${w.id}_access",
                                     onCheckedChange = { onToggleWorkerStatus(w) }
                                 )
+                                if (isPrimaryOwner) {
+                                    PermissionSwitchRow(
+                                        title = if (isAmharic) "የአድሚን ፕሪቪሌጅ (Admin Privilege)" else "Admin Privilege (Co-Admin)",
+                                        subtitle = if (w.hasAdminAccess) {
+                                            if (isAmharic) "ሙሉ የአድሚን ፍቃድ አለው" else "Full Admin access, logs & notifications"
+                                        } else {
+                                            if (isAmharic) "መደበኛ ሰራተኛ" else "Grant full Admin permissions"
+                                        },
+                                        checked = w.hasAdminAccess,
+                                        enabled = !isBusy && isAccessOn,
+                                        testTag = "settings_perm_${w.id}_admin",
+                                        onCheckedChange = { onSetWorkerAdminAccess(w, it) }
+                                    )
+                                }
                                 PermissionSwitchRow(
                                     title = if (isAmharic) "ሽያጭ (Sell Items)" else "Sell Items (POS)",
                                     subtitle = if (isAmharic) "ሽያጭ መመዝገብ" else "Record sales",
@@ -1056,7 +1131,7 @@ fun ProfileSettingsScreen(
                         }
                     }
 
-                    if (isAdmin) {
+                    if (isPrimaryOwner) {
                         HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
                         Surface(
                             color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f),
@@ -1091,6 +1166,9 @@ fun ProfileSettingsScreen(
                                 Button(
                                     onClick = {
                                         resetIncludeWorkers = false
+                                        resetEmail = ""
+                                        resetPassword = ""
+                                        resetError = null
                                         showResetConfirmDialog = true
                                     },
                                     enabled = !isBusy,
@@ -1130,22 +1208,68 @@ fun ProfileSettingsScreen(
 
     if (showResetConfirmDialog) {
         AlertDialog(
-            onDismissRequest = { showResetConfirmDialog = false },
+            onDismissRequest = { if (!isBusy) showResetConfirmDialog = false },
             icon = {
                 Icon(Icons.Default.Warning, contentDescription = null, tint = MaterialTheme.colorScheme.error)
             },
             title = {
-                Text(if (isAmharic) "እርግጠኛ ነዎት? (Are You Sure?)" else "Reset All Shop Data?")
+                Text(if (isAmharic) "የአድሚን ማረጋገጫ (Verify Owner)" else "Verify Owner to Reset Shop")
             },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
                         text = if (isAmharic) {
-                            "ይህ እርምጃ ሁሉንም ሽያጮች፣ ክሬዲቶች፣ እቃዎች፣ ተጨማሪ ስቶሮች፣ ስራዎች እና የእንቅስቃሴ ዝርዝሮችን በቋሚነት ይሰርዛል። መመለስ አይቻልም!"
+                            "ይህ እርምጃ ሁሉንም ሽያጮች፣ ክሬዲቶች፣ እቃዎች፣ ተጨማሪ ስቶሮች፣ ስራዎች እና የእንቅስቃሴ ዝርዝሮችን በቋሚነት ይሰርዛል። ለማረጋገጥ ኢሜይልዎን እና የአድሚን ፓስዎርድዎን ያስገቡ፦"
                         } else {
-                            "This permanently deletes all Sales, Credits, Inventory Items, Extra Stores, Tasks, Attendance, and Activity Logs across all devices. This cannot be undone."
+                            "This permanently deletes all Sales, Credits, Inventory Items, Extra Stores, Tasks, Attendance, and Activity Logs across all devices. Enter your Owner Email and Admin Password to confirm:"
                         },
-                        style = MaterialTheme.typography.bodyMedium
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    if (resetError != null) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = resetError!!,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = resetEmail,
+                        onValueChange = { resetEmail = it; resetError = null },
+                        label = { Text(if (isAmharic) "የባለቤት ኢሜይል (Owner Email)" else "Owner Email") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("reset_confirm_email_input")
+                    )
+                    OutlinedTextField(
+                        value = resetPassword,
+                        onValueChange = { resetPassword = it; resetError = null },
+                        label = { Text(if (isAmharic) "የአድሚን ፓስዎርድ (Admin Password)" else "Admin Password") },
+                        visualTransformation = if (showResetPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        trailingIcon = {
+                            IconButton(
+                                onClick = { showResetPassword = !showResetPassword },
+                                modifier = Modifier.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (showResetPassword) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                    contentDescription = if (showResetPassword) "Hide password" else "Show password"
+                                )
+                            }
+                        },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("reset_confirm_password_input")
                     )
                     Row(
                         modifier = Modifier
@@ -1169,20 +1293,61 @@ fun ProfileSettingsScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        showResetConfirmDialog = false
-                        onResetAllShopData(resetIncludeWorkers) {}
+                        onVerifyAndResetAllShopData(
+                            resetEmail.trim(),
+                            resetPassword,
+                            resetIncludeWorkers,
+                            { err -> resetError = err },
+                            {
+                                showResetConfirmDialog = false
+                                resetEmail = ""
+                                resetPassword = ""
+                                resetError = null
+                            }
+                        )
                     },
-                    enabled = !isBusy,
+                    enabled = !isBusy && resetEmail.isNotBlank() && resetPassword.isNotBlank(),
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
                     modifier = Modifier.testTag("confirm_reset_all_data_button")
                 ) {
-                    Text(if (isAmharic) "አዎ፣ ሁሉንም አጽዳ" else "Yes, Reset Everything")
+                    Text(if (isAmharic) "አረጋግጥ እና አጽዳ" else "Verify & Reset All")
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showResetConfirmDialog = false }) {
+                TextButton(
+                    onClick = { showResetConfirmDialog = false },
+                    enabled = !isBusy
+                ) {
                     Text(if (isAmharic) "ተው (Cancel)" else "Cancel")
                 }
+            }
+        )
+    }
+
+    if (showGrantAdminDialog) {
+        GrantAdminEmailDialog(
+            workers = workers,
+            isAmharic = isAmharic,
+            isBusy = isBusy,
+            errorMessage = grantAdminError,
+            onClearError = { grantAdminError = null },
+            onDismiss = {
+                showGrantAdminDialog = false
+                grantAdminError = null
+            },
+            onGrant = { adminEmail, adminName, adminPass ->
+                onGrantAdminByEmail(
+                    adminEmail,
+                    adminName,
+                    adminPass,
+                    {
+                        showGrantAdminDialog = false
+                        grantAdminError = null
+                    },
+                    { err ->
+                        grantAdminError = err
+                    }
+                )
             }
         )
     }

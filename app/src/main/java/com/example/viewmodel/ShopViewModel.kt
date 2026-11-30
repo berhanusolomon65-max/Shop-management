@@ -6,6 +6,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.AccountStatus
 import com.example.data.ActivityLog
+import com.example.data.ApprovalStatus
 import com.example.data.AttendanceRecord
 import com.example.data.CreditDirection
 import com.example.data.CreditRecord
@@ -24,8 +25,10 @@ import com.example.data.UserProfile
 import com.example.data.WorkerAccount
 import com.example.data.WorkerTask
 import com.example.util.AppSessionPrefs
+import com.example.util.NotificationHelper
 import com.example.util.SecurityUtils
 import com.example.util.SessionPreferenceStore
+import com.example.util.formatEtb
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -143,8 +146,8 @@ class ShopViewModel(
     val activitiesState: StateFlow<UiState<List<ActivityLog>>> = shopState
         .flatMapLatest { sState ->
             val shop = (sState as? UiState.Success)?.data
-            if (shop != null && shop.ownerId == currentUserId) {
-                repository.observeActivities(shop.id, currentUserId)
+            if (shop != null && currentUserId in shop.effectiveAdminUids) {
+                repository.observeActivities(shop.id, shop.ownerId, currentUserId)
                     .map<List<ActivityLog>, UiState<List<ActivityLog>>> { UiState.Success(it) }
                     .catch { error ->
                         val firestoreError = generateSequence(error) { it.cause }
@@ -167,6 +170,8 @@ class ShopViewModel(
 
     private var preferredWorkerId: String? = null
     private var lastRestoredRoleApplied = false
+    private var seededActivityShopId: String? = null
+    private val knownActivityIds = mutableSetOf<String>()
 
     init {
         viewModelScope.launch {
@@ -198,7 +203,9 @@ class ShopViewModel(
                 Triple(shop, workers, profile)
             }.collect { (shop, workers, profile) ->
                 if (shop != null) {
-                    if (shop.ownerId == currentUserId && shop.memberUids.size > 1) {
+                    if (shop.ownerId == currentUserId &&
+                        (shop.memberUids.size > 1 || shop.effectiveAdminUids.size > 1)
+                    ) {
                         repository.syncMemberUidsAcrossShop(shop)
                     }
                     // Apply Remember Me saved role once workers/shop have loaded on startup
@@ -251,6 +258,42 @@ class ShopViewModel(
                 }
             }
         }
+
+        // Trigger OS notification bar alerts for newly arriving pending worker activities
+        viewModelScope.launch {
+            kotlinx.coroutines.flow.combine(shopState, activitiesState, staffSession) { sState, aState, session ->
+                Triple(sState, aState, session)
+            }.collect { (sState, aState, session) ->
+                val shop = (sState as? UiState.Success)?.data ?: return@collect
+                val acts = (aState as? UiState.Success)?.data ?: return@collect
+                if (seededActivityShopId != shop.id) {
+                    knownActivityIds.clear()
+                    knownActivityIds.addAll(acts.map { it.id })
+                    seededActivityShopId = shop.id
+                } else {
+                    val fresh = acts.filter { it.id !in knownActivityIds }
+                    if (fresh.isNotEmpty()) {
+                        knownActivityIds.addAll(fresh.map { it.id })
+                        if (session.isAdminSession) {
+                            fresh.filter {
+                                it.parsedApprovalStatus == ApprovalStatus.PENDING &&
+                                    it.actorId != session.actorId
+                            }.forEach { log ->
+                                val amountText = if (log.amount > 0.0) formatEtb(log.amount, _isAmharic.value) else null
+                                NotificationHelper.showWorkerActivityNotification(
+                                    context = appContext,
+                                    activityId = log.id,
+                                    actorName = log.actorName,
+                                    summary = log.summary,
+                                    amountText = amountText,
+                                    isAmharic = _isAmharic.value
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fun bootstrap() {
@@ -288,20 +331,28 @@ class ShopViewModel(
         val cleanId = identifierRaw.trim()
         if (cleanId.isEmpty() || password.isEmpty()) {
             _loginError.value = if (_isAmharic.value) {
-                "እባክዎ ኢሜይል/Username እና ፓስዎርድ ያስገቡ"
+                "እባክዎ ኢሜይል/ስም/Username እና ፓስዎርድ ያስገቡ"
             } else {
-                "Please enter your email/username and password"
+                "Please enter your email/name/username and password"
             }
             return
         }
 
-        // 1. Check matching Worker in current shop first (so Admin can also log into worker accounts)
-        val matchedWorker = workers.firstOrNull {
-            it.username.equals(cleanId, ignoreCase = true) ||
-                (it.email?.equals(cleanId, ignoreCase = true) == true)
+        val inputHash = SecurityUtils.sha256(password)
+        val inputDigits = cleanId.filter(Char::isDigit)
+
+        // 1. Check matching Worker in current shop first (matches username, email, fullName, or phone)
+        val candidateWorkers = workers.filter {
+            it.username.trim().equals(cleanId, ignoreCase = true) ||
+                (it.email?.trim()?.equals(cleanId, ignoreCase = true) == true) ||
+                it.fullName.trim().equals(cleanId, ignoreCase = true) ||
+                (inputDigits.length >= 6 && it.phone?.filter(Char::isDigit) == inputDigits)
         }
+        val matchedWorker = candidateWorkers.firstOrNull { it.passcodeHash == inputHash }
+            ?: candidateWorkers.firstOrNull()
+
         if (matchedWorker != null) {
-            if (SecurityUtils.sha256(password) != matchedWorker.passcodeHash) {
+            if (inputHash != matchedWorker.passcodeHash) {
                 _loginError.value = if (_isAmharic.value) "የሰራተኛው ፓስዎርድ የተሳሳተ ነው" else "Incorrect password"
                 return
             }
@@ -333,7 +384,7 @@ class ShopViewModel(
             return
         }
 
-        // 2. Check Admin owner login (with first-time password creation if adminPinHash is empty)
+        // 2. Check Admin owner login (but first check remote email invite if this is a brand-new empty shop)
         if (shop != null && shop.ownerId == currentUserId) {
             val adminIdentifiers = listOfNotNull(
                 userProfile?.email,
@@ -358,6 +409,41 @@ class ShopViewModel(
                     }
                     viewModelScope.launch {
                         _isBusy.value = true
+                        // If a worker/co-admin signed in on a fresh device, check if their email has a shop invite first
+                        if (workers.isEmpty() && cleanId.contains("@")) {
+                            val joined = repository.tryJoinEmailInviteIfMatches(cleanId, password, userDisplayName)
+                            if (joined != null) {
+                                val w = joined.worker
+                                if (w != null && w.parsedStatus == AccountStatus.INACTIVE) {
+                                    _isBusy.value = false
+                                    _loginError.value = if (_isAmharic.value) {
+                                        "ይህ የሰራተኛ አካውንት በአድሚን ተዘግቷል (Access OFF)"
+                                    } else {
+                                        "Your worker account is currently turned OFF by Admin"
+                                    }
+                                    return@launch
+                                }
+                                val now = System.currentTimeMillis()
+                                preferredWorkerId = w?.id
+                                w?.let { _staffSession.value = StaffSession.Worker(it) }
+                                _activeShopId.value = joined.shopId
+                                _lastActivityMillis.value = now
+                                SessionPreferenceStore.saveUnlockedSession(
+                                    context = appContext,
+                                    rememberMe = rememberMe,
+                                    identifier = cleanId,
+                                    roleType = SessionPreferenceStore.ROLE_WORKER,
+                                    workerId = w?.id.orEmpty(),
+                                    nowMillis = now
+                                )
+                                lastRestoredRoleApplied = true
+                                _isBusy.value = false
+                                _loginError.value = null
+                                _isSessionUnlocked.value = true
+                                return@launch
+                            }
+                        }
+
                         val emailToSave = cleanId.takeIf { it.contains("@") } ?: userProfile?.email ?: signedInEmail
                         repository.updateAdminAccountProfile(
                             shop = shop,
@@ -397,7 +483,7 @@ class ShopViewModel(
                     }
                     return
                 } else {
-                    if (SecurityUtils.sha256(password) != shop.adminPinHash) {
+                    if (inputHash != shop.adminPinHash) {
                         _loginError.value = if (_isAmharic.value) {
                             "የአድሚን ፓስዎርድ የተሳሳተ ነው"
                         } else {
@@ -472,9 +558,9 @@ class ShopViewModel(
             }
         } else {
             _loginError.value = if (_isAmharic.value) {
-                "የሚመሳሰል መለያ አልተገኘም። ኢሜይልዎን ወይም Invite Code ይጠቀሙ።"
+                "የሚመሳሰል መለያ አልተገኘም። ስምዎን፣ ኢሜይልዎን ወይም Invite Code ይጠቀሙ።"
             } else {
-                "Account not found. Check your email/username or use Join Shop with Invite Code."
+                "Account not found. Check your Name/Email/Username or use Join Shop with Invite Code."
             }
         }
     }
@@ -585,20 +671,23 @@ class ShopViewModel(
 
     fun switchToWorker(identifier: String, password: String, workers: List<WorkerAccount>): Boolean {
         val clean = identifier.trim()
-        val match = workers.firstOrNull {
-            (it.username.equals(clean, ignoreCase = true) ||
-                (it.email?.equals(clean, ignoreCase = true) == true)) &&
+        val inputHash = SecurityUtils.sha256(password)
+        val candidates = workers.filter {
+            (it.username.trim().equals(clean, ignoreCase = true) ||
+                (it.email?.trim()?.equals(clean, ignoreCase = true) == true) ||
+                it.fullName.trim().equals(clean, ignoreCase = true)) &&
                 it.parsedStatus == AccountStatus.ACTIVE
         }
+        val match = candidates.firstOrNull { it.passcodeHash == inputHash } ?: candidates.firstOrNull()
         if (match == null) {
             _snackbarMessage.value = if (_isAmharic.value) {
-                "ንቁ የሰራተኛ ኢሜይል ወይም Username አልተገኘም"
+                "ንቁ የሰራተኛ ስም፣ ኢሜይል ወይም Username አልተገኘም"
             } else {
-                "Active worker email or username not found"
+                "Active worker name, email, or username not found"
             }
             return false
         }
-        if (SecurityUtils.sha256(password) != match.passcodeHash) {
+        if (inputHash != match.passcodeHash) {
             _snackbarMessage.value = if (_isAmharic.value) "የሰራተኛው ፓስዎርድ የተሳሳተ ነው" else "Incorrect worker password"
             return false
         }
@@ -673,14 +762,78 @@ class ShopViewModel(
         }
     }
 
-    fun resetAllShopData(shop: Shop, includeWorkers: Boolean, onDone: () -> Unit = {}) {
+    fun verifyAndResetShopData(
+        shop: Shop,
+        userProfile: UserProfile?,
+        emailInput: String,
+        passwordInput: String,
+        includeWorkers: Boolean,
+        onError: (String) -> Unit,
+        onDone: () -> Unit
+    ) {
+        if (shop.ownerId != currentUserId || _staffSession.value !is StaffSession.Admin) {
+            onError(
+                if (_isAmharic.value) "የሱቅ መረጃን ማጽዳት የሚችለው ዋናው ባለቤት ብቻ ነው"
+                else "Only the primary Shop Owner can reset shop data"
+            )
+            return
+        }
+        val cleanEmail = emailInput.trim().lowercase()
+        val cleanPass = passwordInput
+        if (cleanEmail.isBlank() || cleanPass.isBlank()) {
+            onError(
+                if (_isAmharic.value) "እባክዎ ኢሜይልዎን እና የአድሚን ፓስዎርድዎን ያስገቡ"
+                else "Please enter both your Email and Admin Password"
+            )
+            return
+        }
+        val knownOwnerEmails = listOfNotNull(userProfile?.email, signedInEmail)
+            .map { it.trim().lowercase() }
+            .filter { it.isNotBlank() }
+        val emailMatches = if (knownOwnerEmails.isNotEmpty()) {
+            cleanEmail in knownOwnerEmails
+        } else {
+            cleanEmail.contains("@")
+        }
+        if (!emailMatches) {
+            onError(
+                if (_isAmharic.value) "ያስገቡት ኢሜይል ከባለቤቱ ኢሜይል ጋር አይመሳሰልም"
+                else "Email does not match the Shop Owner email"
+            )
+            return
+        }
+        if (shop.adminPinHash.isBlank()) {
+            onError(
+                if (_isAmharic.value) "መጀመሪያ በ Profile Settings ውስጥ የአድሚን ፓስዎርድ ያስቀምጡ"
+                else "Set an Admin Password in Profile Settings before resetting data"
+            )
+            return
+        }
+        if (SecurityUtils.sha256(cleanPass) != shop.adminPinHash) {
+            onError(
+                if (_isAmharic.value) "የአድሚን ፓስዎርድ የተሳሳተ ነው"
+                else "Incorrect Admin Password"
+            )
+            return
+        }
         val msg = if (_isAmharic.value) {
             "ሁሉም የሱቅ መረጃ ተሰርዟል! አዲስ መጀመር ይችላሉ።"
         } else {
             "All shop data has been reset! Ready for a clean start."
         }
-        runMutation(msg, onDone) {
-            repository.resetAllShopData(shop, includeWorkers, _staffSession.value)
+        viewModelScope.launch {
+            _isBusy.value = true
+            repository.resetAllShopData(shop, includeWorkers, _staffSession.value).fold(
+                onSuccess = {
+                    _isBusy.value = false
+                    _snackbarMessage.value = msg
+                    onDone()
+                },
+                onFailure = { err ->
+                    _isBusy.value = false
+                    onError(err.localizedMessage ?: "Reset failed")
+                }
+            )
         }
     }
 
@@ -839,21 +992,92 @@ class ShopViewModel(
         password: String,
         roleTitle: String,
         phone: String?,
-        onInviteCreated: (String) -> Unit
+        grantAdmin: Boolean = false,
+        onInviteCreated: (String) -> Unit,
+        onError: (String) -> Unit = {}
     ) {
         viewModelScope.launch {
             _isBusy.value = true
-            repository.addWorker(shop, fullName, username, email, password, roleTitle, phone, _staffSession.value).fold(
+            repository.addWorker(
+                shop = shop,
+                fullName = fullName,
+                username = username,
+                email = email,
+                password = password,
+                roleTitle = roleTitle,
+                phone = phone,
+                actor = _staffSession.value,
+                grantAdmin = grantAdmin
+            ).fold(
                 onSuccess = { code ->
                     _isBusy.value = false
-                    _snackbarMessage.value = "Worker created! Invite code: $code"
+                    _snackbarMessage.value = if (_isAmharic.value) {
+                        "አካውንቱ ተፈጥሯል! Invite Code: $code"
+                    } else {
+                        "Worker created! Invite code: $code"
+                    }
                     onInviteCreated(code)
                 },
                 onFailure = { err ->
                     _isBusy.value = false
-                    _snackbarMessage.value = err.localizedMessage ?: "Failed to add worker"
+                    val msg = err.localizedMessage ?: "Failed to create worker account"
+                    _snackbarMessage.value = msg
+                    onError(msg)
                 }
             )
+        }
+    }
+
+    fun grantAdminByEmail(
+        shop: Shop,
+        email: String,
+        fullName: String?,
+        password: String?,
+        workers: List<WorkerAccount>,
+        onDone: (String) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            repository.grantAdminByEmail(shop, email, fullName, password, workers, _staffSession.value).fold(
+                onSuccess = { code ->
+                    _isBusy.value = false
+                    _snackbarMessage.value = if (_isAmharic.value) {
+                        "የአድሚን ፍቃድ ለ $email ተሰጥቷል"
+                    } else {
+                        "Admin privilege granted for $email"
+                    }
+                    onDone(code)
+                },
+                onFailure = { err ->
+                    _isBusy.value = false
+                    val msg = err.localizedMessage ?: "Could not grant Admin privilege"
+                    _snackbarMessage.value = msg
+                    onError(msg)
+                }
+            )
+        }
+    }
+
+    fun setWorkerAdminAccess(shop: Shop, worker: WorkerAccount, enableAdmin: Boolean) {
+        val msg = if (enableAdmin) {
+            if (_isAmharic.value) "ለ${worker.fullName} የአድሚን ፍቃድ ተሰጥቷል" else "Granted Admin privilege to ${worker.fullName}"
+        } else {
+            if (_isAmharic.value) "ከ${worker.fullName} የአድሚን ፍቃድ ተነስቷል" else "Removed Admin privilege from ${worker.fullName}"
+        }
+        runMutation(msg) {
+            repository.setWorkerAdminAccess(shop, worker, enableAdmin, _staffSession.value)
+        }
+    }
+
+    fun reviewActivity(shop: Shop, activity: ActivityLog, accept: Boolean) {
+        val msg = if (accept) {
+            if (_isAmharic.value) "ተግባሩ ተቀባይነት አግኝቷል (Accepted)" else "Worker action accepted"
+        } else {
+            if (_isAmharic.value) "ተግባሩ ተቀባይነት አላገኘም — እቃው እና ገንዘቡ ተመልሷል (Disaccepted)" else "Disaccepted & reverted stock/money changes"
+        }
+        runMutation(msg) {
+            repository.reviewActivity(shop, activity, accept, _staffSession.value)
         }
     }
 

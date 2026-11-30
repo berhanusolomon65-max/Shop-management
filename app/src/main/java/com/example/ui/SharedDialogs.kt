@@ -345,7 +345,7 @@ fun StaffSwitchDialog(
                         OutlinedTextField(
                             value = username,
                             onValueChange = { username = it },
-                            label = { Text(if (isAmharic) "ኢሜይል ወይም Username" else "Email or Username") },
+                            label = { Text(if (isAmharic) "ስም፣ ኢሜይል ወይም Username" else "Name, Email or Username") },
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()

@@ -763,4 +763,156 @@ test("Admin can generate unlimited invite codes and update existing email invite
   );
 });
 
+test("Promoted Co-Admin can join via admin invite, list activities, and Accept/Disaccept worker actions; regular worker cannot", async () => {
+  await seedShopWithAdminAndWorker({ canSell: true });
+  const CO_ADMIN_UID = "coadmin_123";
+  const ts = pastDate(15000);
+  const nowTs = pastDate(1000);
+  const adminDb = testEnv.authenticatedContext(ADMIN_UID).firestore();
+  const workerDb = testEnv.authenticatedContext(WORKER_UID).firestore();
+  const coAdminDb = testEnv.authenticatedContext(CO_ADMIN_UID).firestore();
+
+  // Regular worker CANNOT add self to adminUids even with a normal invite
+  await assertSucceeds(
+    adminDb.collection("invites").doc("NORMAL01").set({
+      shopId: SHOP_ID,
+      shopName: "Merkato Auto Parts",
+      ownerId: ADMIN_UID,
+      workerId: "w_1",
+      workerUsername: "abebe",
+      passcodeHash: "hash",
+      hasAdminAccess: false,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertFails(
+    workerDb.collection("shops").doc(SHOP_ID).update({
+      memberUids: [ADMIN_UID, WORKER_UID],
+      adminUids: [ADMIN_UID, WORKER_UID],
+      lastInviteCode: "NORMAL01",
+      updatedAt: nowTs,
+    })
+  );
+
+  // Owner grants Co-Admin privilege to 123@example.com
+  await assertSucceeds(
+    adminDb.collection("shops").doc(SHOP_ID).collection("workers").doc("w_admin_123").set({
+      shopId: SHOP_ID,
+      ownerId: ADMIN_UID,
+      memberUids: [ADMIN_UID, WORKER_UID],
+      fullName: "CoAdmin 123",
+      username: "123",
+      email: "123@example.com",
+      passcodeHash: "hash123",
+      roleTitle: "Co-Admin",
+      accountStatus: "ACTIVE",
+      canSell: true,
+      canAddStock: true,
+      canEditStock: true,
+      canAddCredit: true,
+      canIncreaseCredit: true,
+      canRecordPayment: true,
+      canDelete: true,
+      canViewReports: true,
+      canEditProfile: true,
+      hasAdminAccess: true,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+  await assertSucceeds(
+    adminDb.collection("invites").doc("ADM12300").set({
+      shopId: SHOP_ID,
+      shopName: "Merkato Auto Parts",
+      ownerId: ADMIN_UID,
+      workerId: "w_admin_123",
+      workerUsername: "123",
+      workerEmail: "123@example.com",
+      passcodeHash: "hash123",
+      hasAdminAccess: true,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Co-Admin joins shop AND joins adminUids via verified admin invite
+  await assertSucceeds(
+    coAdminDb.collection("shops").doc(SHOP_ID).update({
+      memberUids: [ADMIN_UID, WORKER_UID, CO_ADMIN_UID],
+      adminUids: [CO_ADMIN_UID],
+      lastInviteCode: "ADM12300",
+      updatedAt: nowTs,
+    })
+  );
+
+  // Worker creates PENDING activity with revert metadata (including adminUids)
+  await assertSucceeds(
+    workerDb.collection("shops").doc(SHOP_ID).collection("activities").doc("act_pending_sale").set({
+      shopId: SHOP_ID,
+      ownerId: ADMIN_UID,
+      memberUids: [ADMIN_UID, WORKER_UID, CO_ADMIN_UID],
+      adminUids: [ADMIN_UID, CO_ADMIN_UID],
+      actorId: "w_1",
+      actorName: "Abebe",
+      actionType: "SALE_CASH",
+      summary: "Sold 2 x Brake Pad",
+      locationName: "Main Shop",
+      amount: 1200.0,
+      eventEpochMillis: Date.now(),
+      approvalStatus: "PENDING",
+      targetCollection: "sales",
+      targetId: "sale_rev_1",
+      itemId: "item_rev_1",
+      quantityDelta: 2,
+      createdAt: nowTs,
+      updatedAt: nowTs,
+    })
+  );
+
+  // Worker CANNOT approve/disaccept own activity or list activities via adminUids
+  await assertFails(
+    workerDb.collection("shops").doc(SHOP_ID).collection("activities").doc("act_pending_sale").update({
+      approvalStatus: "ACCEPTED",
+      reviewedBy: "Abebe",
+      reviewedAtMillis: Date.now(),
+      updatedAt: pastDate(500),
+    })
+  );
+
+  // Co-Admin CAN list activities where adminUids array-contains CO_ADMIN_UID and Disaccept once
+  await assertSucceeds(
+    coAdminDb.collection("shops").doc(SHOP_ID).collection("activities")
+      .where("adminUids", "array-contains", CO_ADMIN_UID).get()
+  );
+  await assertSucceeds(
+    coAdminDb.collection("shops").doc(SHOP_ID).collection("activities").doc("act_pending_sale").update({
+      approvalStatus: "DISACCEPTED",
+      reviewedBy: "CoAdmin 123",
+      reviewedAtMillis: Date.now(),
+      updatedAt: pastDate(400),
+    })
+  );
+
+  // Second review attempt FAILS (idempotency lock)
+  await assertFails(
+    adminDb.collection("shops").doc(SHOP_ID).collection("activities").doc("act_pending_sale").update({
+      approvalStatus: "ACCEPTED",
+      reviewedBy: "Owner",
+      reviewedAtMillis: Date.now(),
+      updatedAt: pastDate(200),
+    })
+  );
+
+  // Co-Admin CANNOT elevate a worker to hasAdminAccess or delete shop
+  await assertFails(
+    coAdminDb.collection("shops").doc(SHOP_ID).collection("workers").doc("w_1").update({
+      hasAdminAccess: true,
+      updatedAt: pastDate(150),
+    })
+  );
+  await assertFails(coAdminDb.collection("shops").doc(SHOP_ID).delete());
+});
+
+
 
