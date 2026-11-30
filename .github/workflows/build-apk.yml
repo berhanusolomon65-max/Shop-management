@@ -26,11 +26,10 @@ jobs:
         run: |
           SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           SDKMANAGER=$(find "$SDK_DIR" -name sdkmanager -type f 2>/dev/null | head -n 1 || true)
-          echo "Using SDK_DIR=$SDK_DIR, sdkmanager=$SDKMANAGER"
           if [ -n "$SDKMANAGER" ]; then
             yes | "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses > /dev/null 2>&1 || true
             for pkg in "platform-tools" "build-tools;36.0.0" "platforms;android-36" "platforms;android-36.1"; do
-              "$SDKMANAGER" --sdk_root="$SDK_DIR" "$pkg" || echo "Skipped/warn: $pkg"
+              "$SDKMANAGER" --sdk_root="$SDK_DIR" "$pkg" >/dev/null 2>&1 || true
             done
           fi
 
@@ -39,11 +38,29 @@ jobs:
           GOOGLE_SERVICES_JSON_SECRET: ${{ secrets.GOOGLE_SERVICES_JSON }}
           DEBUG_KEYSTORE_BASE64_SECRET: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
         run: |
-          if [ -n "$GOOGLE_SERVICES_JSON_SECRET" ] && [ ! -f app/google-services.json ]; then
+          if [ -n "$GOOGLE_SERVICES_JSON_SECRET" ]; then
             printf '%s' "$GOOGLE_SERVICES_JSON_SECRET" > app/google-services.json
             echo "Restored app/google-services.json from GitHub Secret."
           elif [ ! -f app/google-services.json ]; then
-            echo "::warning::app/google-services.json is missing! Add GOOGLE_SERVICES_JSON secret in GitHub repo settings so Firebase & Google Sign-In work in the APK."
+            echo "::warning::app/google-services.json is missing! Add GOOGLE_SERVICES_JSON secret in GitHub repo settings."
+          fi
+
+          if [ -f app/google-services.json ]; then
+            python3 - <<'PY'
+          import json, sys
+          try:
+              with open("app/google-services.json", "r", encoding="utf-8") as f:
+                  text = f.read()
+              data = json.loads(text)
+              clients = [c.get("client_info", {}).get("android_client_info", {}).get("package_name") for c in data.get("client", [])]
+              print(f"google-services.json valid JSON ({len(text.splitlines())} lines), packages={clients}")
+              if "com.aistudio.shopledger.mqtpxz" not in clients:
+                  print("::error::GOOGLE_SERVICES_JSON is incomplete (missing com.aistudio.shopledger.mqtpxz). Please copy the ENTIRE google-services.json file!")
+                  sys.exit(1)
+          except Exception as e:
+              print(f"::error::GOOGLE_SERVICES_JSON is invalid/truncated JSON ({e}). Please copy the ENTIRE google-services.json file!")
+              sys.exit(1)
+          PY
           fi
 
           if [ -n "$DEBUG_KEYSTORE_BASE64_SECRET" ]; then
@@ -55,6 +72,7 @@ jobs:
           fi
 
           if [ ! -f debug.keystore ]; then
+            echo "::warning::debug.keystore.base64 was missing; generating a new debug keystore."
             keytool -genkeypair -v -keystore debug.keystore \
               -storepass android -alias androiddebugkey -keypass android \
               -keyalg RSA -keysize 2048 -validity 10000 \
@@ -77,13 +95,20 @@ jobs:
 
       - name: Build Debug APK
         run: |
-          gradle :app:assembleDebug \
+          set -o pipefail
+          if ! gradle :app:assembleDebug \
             --no-daemon \
             --no-configuration-cache \
             --no-build-cache \
             --console=plain \
+            --quiet \
             -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8" \
-            -Dorg.gradle.workers.max=2
+            -Dorg.gradle.workers.max=2 > build.log 2>&1; then
+            echo "=== GRADLE BUILD ERROR ==="
+            tail -n 45 build.log
+            exit 1
+          fi
+          echo "Gradle assembleDebug succeeded!"
 
       - name: Prepare APK file
         run: cp app/build/outputs/apk/debug/app-debug.apk ShopLedger.apk
