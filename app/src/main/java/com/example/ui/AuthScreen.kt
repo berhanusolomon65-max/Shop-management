@@ -163,7 +163,12 @@ fun onGoogleSignInClicked(
             }
         } catch (e: GetCredentialCancellationException) {
             Log.w("Auth", "Google Sign-In flow cancelled or dismissed: ${e.message}", e)
-            onAuthCancelled()
+            val msg = e.message.orEmpty()
+            if (msg.contains("16") || msg.contains("28444") || msg.contains("whitelist", ignoreCase = true) || msg.contains("developer", ignoreCase = true)) {
+                onAuthError("Google Sign-In configuration error (SHA-1 / Debug Keystore mismatch): $msg")
+            } else {
+                onAuthCancelled()
+            }
         } catch (e: Exception) {
             Log.e("Auth", "Google Sign-In failed", e)
             onAuthError(e.localizedMessage ?: "Sign in failed")
