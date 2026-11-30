@@ -29,8 +29,11 @@ jobs:
           echo "Using SDK_DIR=$SDK_DIR, sdkmanager=$SDKMANAGER"
           if [ -n "$SDKMANAGER" ]; then
             yes | "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses > /dev/null 2>&1 || true
-            "$SDKMANAGER" --sdk_root="$SDK_DIR" "platforms;android-36" "platforms;android-36.1" "build-tools;36.0.0" || true
+            for pkg in "platform-tools" "build-tools;36.0.0" "platforms;android-36" "platforms;android-36.1"; do
+              "$SDKMANAGER" --sdk_root="$SDK_DIR" "$pkg" || echo "Skipped/warn: $pkg"
+            done
           fi
+          ls -la "$SDK_DIR/platforms" || true
 
       - name: Prepare debug keystore and .env
         run: |
@@ -55,9 +58,17 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '9.3.1'
+          cache-disabled: true
 
       - name: Build Debug APK
-        run: gradle :app:assembleDebug --no-daemon --stacktrace
+        run: |
+          gradle :app:assembleDebug \
+            --no-daemon \
+            --no-configuration-cache \
+            --no-build-cache \
+            --console=plain \
+            -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8" \
+            -Dorg.gradle.workers.max=2
 
       - name: Prepare APK file
         run: cp app/build/outputs/apk/debug/app-debug.apk ShopLedger.apk
