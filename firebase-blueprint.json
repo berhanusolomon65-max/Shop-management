@@ -1,0 +1,280 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Signed-in Google user profile mapping to active shop workspace.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "displayName": { "type": "string" },
+        "email": { "type": "string" },
+        "phone": { "type": "string" },
+        "activeShopId": { "type": "string" },
+        "activeWorkerId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp" }
+      },
+      "required": ["userId", "displayName", "activeShopId", "createdAt", "updatedAt"]
+    },
+    "Shop": {
+      "title": "Shop",
+      "description": "Main business workspace containing shop and multiple stores.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "name": { "type": "string" },
+        "adminPinHash": { "type": "string" },
+        "lastInviteCode": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp" }
+      },
+      "required": ["ownerId", "memberUids", "name", "adminPinHash", "createdAt", "updatedAt"]
+    },
+    "ShopInvite": {
+      "title": "ShopInvite",
+      "description": "Invite token created by Admin so workers can join from another device.",
+      "type": "object",
+      "properties": {
+        "shopId": { "type": "string" },
+        "shopName": { "type": "string" },
+        "ownerId": { "type": "string" },
+        "workerId": { "type": "string" },
+        "workerUsername": { "type": "string" },
+        "workerEmail": { "type": "string" },
+        "passcodeHash": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp" }
+      },
+      "required": ["shopId", "shopName", "ownerId", "workerId", "workerUsername", "passcodeHash", "createdAt", "updatedAt"]
+    },
+    "StockLocation": {
+      "title": "StockLocation",
+      "description": "Either the main Shop or one of the warehouse Stores.",
+      "type": "object",
+      "properties": {
+        "shopId": { "type": "string" },
+        "ownerId": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "name": { "type": "string" },
+        "locationType": { "type": "string", "enum": ["SHOP", "STORE"] },
+        "description": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp" }
+      },
+      "required": ["shopId", "ownerId", "memberUids", "name", "locationType", "createdAt", "updatedAt"]
+    },
+    "InventoryItem": {
+      "title": "InventoryItem",
+      "description": "Product stocked in either the Shop or a specific Store.",
+      "type": "object",
+      "properties": {
+        "shopId": { "type": "string" },
+        "ownerId": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "locationId": { "type": "string" },
+        "locationName": { "type": "string" },
+        "name": { "type": "string" },
+        "brand": { "type": "string" },
+        "category": { "type": "string" },
+        "quantity": { "type": "integer" },
+        "costPrice": { "type": "number" },
+        "defaultSellingPrice": { "type": "number" },
+        "lowStockThreshold": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp" }
+      },
+      "required": ["shopId", "ownerId", "memberUids", "locationId", "locationName", "name", "quantity", "costPrice", "defaultSellingPrice", "lowStockThreshold", "createdAt", "updatedAt"]
+    },
+    "SaleRecord": {
+      "title": "SaleRecord",
+      "description": "Daily sale transaction with flexible selling price, payment type, and inventory deduction.",
+      "type": "object",
+      "properties": {
+        "shopId": { "type": "string" },
+        "ownerId": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "locationId": { "type": "string" },
+        "locationName": { "type": "string" },
+        "locationType": { "type": "string", "enum": ["SHOP", "STORE"] },
+        "itemId": { "type": "string" },
+        "itemName": { "type": "string" },
+        "quantity": { "type": "integer" },
+        "unitCostPrice": { "type": "number" },
+        "unitSellingPrice": { "type": "number" },
+        "totalAmount": { "type": "number" },
+        "profitAmount": { "type": "number" },
+        "paymentMethod": { "type": "string", "enum": ["CASH", "CREDIT"] },
+        "customerName": { "type": "string" },
+        "creditId": { "type": "string" },
+        "workerId": { "type": "string" },
+        "workerName": { "type": "string" },
+        "saleEpochMillis": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp" }
+      },
+      "required": ["shopId", "ownerId", "memberUids", "locationId", "locationName", "locationType", "itemId", "itemName", "quantity", "unitCostPrice", "unitSellingPrice", "totalAmount", "profitAmount", "paymentMethod", "workerId", "workerName", "saleEpochMillis", "createdAt", "updatedAt"]
+    },
+    "CreditRecord": {
+      "title": "CreditRecord",
+      "description": "Customer (GIVEN) or supplier (RECEIVED) credit ledger entry with payment tracking.",
+      "type": "object",
+      "properties": {
+        "shopId": { "type": "string" },
+        "ownerId": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "creditDirection": { "type": "string", "enum": ["GIVEN", "RECEIVED"] },
+        "personName": { "type": "string" },
+        "itemName": { "type": "string" },
+        "quantity": { "type": "integer" },
+        "totalAmount": { "type": "number" },
+        "paidAmount": { "type": "number" },
+        "status": { "type": "string", "enum": ["NOT_PAID", "PARTIAL", "PAID"] },
+        "notes": { "type": "string" },
+        "saleId": { "type": "string" },
+        "workerId": { "type": "string" },
+        "workerName": { "type": "string" },
+        "creditEpochMillis": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp" }
+      },
+      "required": ["shopId", "ownerId", "memberUids", "creditDirection", "personName", "itemName", "quantity", "totalAmount", "paidAmount", "status", "workerId", "workerName", "creditEpochMillis", "createdAt", "updatedAt"]
+    },
+    "WorkerAccount": {
+      "title": "WorkerAccount",
+      "description": "Individual worker account with username and hashed password managed by Admin.",
+      "type": "object",
+      "properties": {
+        "shopId": { "type": "string" },
+        "ownerId": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "fullName": { "type": "string" },
+        "username": { "type": "string" },
+        "email": { "type": "string" },
+        "passcodeHash": { "type": "string" },
+        "roleTitle": { "type": "string" },
+        "phone": { "type": "string" },
+        "accountStatus": { "type": "string", "enum": ["ACTIVE", "INACTIVE"] },
+        "linkedUid": { "type": "string" },
+        "canSell": { "type": "boolean" },
+        "canAddStock": { "type": "boolean" },
+        "canEditStock": { "type": "boolean" },
+        "canAddCredit": { "type": "boolean" },
+        "canIncreaseCredit": { "type": "boolean" },
+        "canRecordPayment": { "type": "boolean" },
+        "canDelete": { "type": "boolean" },
+        "canViewReports": { "type": "boolean" },
+        "canEditProfile": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp" }
+      },
+      "required": ["shopId", "ownerId", "memberUids", "fullName", "username", "passcodeHash", "roleTitle", "accountStatus", "createdAt", "updatedAt"]
+    },
+    "WorkerTask": {
+      "title": "WorkerTask",
+      "description": "Task assigned by Admin to a worker.",
+      "type": "object",
+      "properties": {
+        "shopId": { "type": "string" },
+        "ownerId": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "title": { "type": "string" },
+        "description": { "type": "string" },
+        "assignedWorkerId": { "type": "string" },
+        "assignedWorkerName": { "type": "string" },
+        "priority": { "type": "string", "enum": ["LOW", "MEDIUM", "HIGH"] },
+        "status": { "type": "string", "enum": ["PENDING", "IN_PROGRESS", "COMPLETED"] },
+        "dueEpochMillis": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp" }
+      },
+      "required": ["shopId", "ownerId", "memberUids", "title", "assignedWorkerId", "assignedWorkerName", "priority", "status", "dueEpochMillis", "createdAt", "updatedAt"]
+    },
+    "AttendanceRecord": {
+      "title": "AttendanceRecord",
+      "description": "Worker clock-in and clock-out attendance record.",
+      "type": "object",
+      "properties": {
+        "shopId": { "type": "string" },
+        "ownerId": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "workerId": { "type": "string" },
+        "workerName": { "type": "string" },
+        "dateKey": { "type": "string" },
+        "checkInMillis": { "type": "integer" },
+        "checkOutMillis": { "type": "integer" },
+        "status": { "type": "string", "enum": ["CLOCKED_IN", "CLOCKED_OUT"] },
+        "note": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp" }
+      },
+      "required": ["shopId", "ownerId", "memberUids", "workerId", "workerName", "dateKey", "checkInMillis", "checkOutMillis", "status", "createdAt", "updatedAt"]
+    },
+    "ActivityLog": {
+      "title": "ActivityLog",
+      "description": "Chronological activity log for monitoring worker & admin actions.",
+      "type": "object",
+      "properties": {
+        "shopId": { "type": "string" },
+        "ownerId": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "actorId": { "type": "string" },
+        "actorName": { "type": "string" },
+        "actionType": { "type": "string" },
+        "summary": { "type": "string" },
+        "locationName": { "type": "string" },
+        "amount": { "type": "number" },
+        "eventEpochMillis": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp" }
+      },
+      "required": ["shopId", "ownerId", "memberUids", "actorId", "actorName", "actionType", "summary", "amount", "eventEpochMillis", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Signed-in user profile"
+    },
+    "/shops/{shopId}": {
+      "schema": { "$ref": "#/entities/Shop" },
+      "description": "Shop workspace"
+    },
+    "/invites/{inviteCode}": {
+      "schema": { "$ref": "#/entities/ShopInvite" },
+      "description": "Worker device invite codes"
+    },
+    "/shops/{shopId}/locations/{locationId}": {
+      "schema": { "$ref": "#/entities/StockLocation" },
+      "description": "Shop and warehouse store locations"
+    },
+    "/shops/{shopId}/items/{itemId}": {
+      "schema": { "$ref": "#/entities/InventoryItem" },
+      "description": "Inventory items per shop or store"
+    },
+    "/shops/{shopId}/sales/{saleId}": {
+      "schema": { "$ref": "#/entities/SaleRecord" },
+      "description": "Sales transactions"
+    },
+    "/shops/{shopId}/credits/{creditId}": {
+      "schema": { "$ref": "#/entities/CreditRecord" },
+      "description": "Customer and supplier credits"
+    },
+    "/shops/{shopId}/workers/{workerId}": {
+      "schema": { "$ref": "#/entities/WorkerAccount" },
+      "description": "Individual worker accounts"
+    },
+    "/shops/{shopId}/tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/WorkerTask" },
+      "description": "Assigned worker tasks"
+    },
+    "/shops/{shopId}/attendance/{attendanceId}": {
+      "schema": { "$ref": "#/entities/AttendanceRecord" },
+      "description": "Worker attendance logs"
+    },
+    "/shops/{shopId}/activities/{activityId}": {
+      "schema": { "$ref": "#/entities/ActivityLog" },
+      "description": "Worker and admin activity logs"
+    }
+  }
+}

@@ -1,0 +1,591 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    function isValidMemberUids(uids) {
+      return uids is list && uids.size() >= 1 && uids.size() <= 200 && uids[0] is string;
+    }
+
+    function isOptionalString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isOptionalBool(data, key) {
+      return !(key in data) || data[key] is bool;
+    }
+
+    function isShopMemberRead(shopId) {
+      return isSignedIn() &&
+             isValidId(shopId) &&
+             exists(/databases/$(database)/documents/shops/$(shopId)) &&
+             (
+               get(/databases/$(database)/documents/shops/$(shopId)).data.ownerId == request.auth.uid ||
+               request.auth.uid in get(/databases/$(database)/documents/shops/$(shopId)).data.memberUids
+             );
+    }
+
+    function isShopMemberByParent(shopId) {
+      return isSignedIn() &&
+             isValidId(shopId) &&
+             existsAfter(/databases/$(database)/documents/shops/$(shopId)) &&
+             (
+               getAfter(/databases/$(database)/documents/shops/$(shopId)).data.ownerId == request.auth.uid ||
+               request.auth.uid in getAfter(/databases/$(database)/documents/shops/$(shopId)).data.memberUids
+             );
+    }
+
+    function parentShopOwner(shopId) {
+      return getAfter(/databases/$(database)/documents/shops/$(shopId)).data.ownerId;
+    }
+
+    function workerHasPerm(shopId, permKey) {
+      let userPath = /databases/$(database)/documents/users/$(request.auth.uid);
+      return exists(userPath) &&
+             get(userPath).data.activeWorkerId is string &&
+             get(userPath).data.activeWorkerId.size() > 0 &&
+             exists(/databases/$(database)/documents/shops/$(shopId)/workers/$(get(userPath).data.activeWorkerId)) &&
+             get(/databases/$(database)/documents/shops/$(shopId)/workers/$(get(userPath).data.activeWorkerId)).data.linkedUid == request.auth.uid &&
+             get(/databases/$(database)/documents/shops/$(shopId)/workers/$(get(userPath).data.activeWorkerId)).data.accountStatus == 'ACTIVE' &&
+             (
+               (permKey == 'canSell' && !('canSell' in get(/databases/$(database)/documents/shops/$(shopId)/workers/$(get(userPath).data.activeWorkerId)).data)) ||
+               (permKey in get(/databases/$(database)/documents/shops/$(shopId)/workers/$(get(userPath).data.activeWorkerId)).data &&
+                get(/databases/$(database)/documents/shops/$(shopId)/workers/$(get(userPath).data.activeWorkerId)).data[permKey] == true)
+             );
+    }
+
+    // --- Validation Helpers ---
+    function isValidUserProfile(data) {
+      return data.userId is string && isValidId(data.userId) &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+             isOptionalString(data, 'email', 120) &&
+             isOptionalString(data, 'phone', 40) &&
+             data.activeShopId is string && isValidId(data.activeShopId) &&
+             isOptionalString(data, 'activeWorkerId', 128) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidShop(data) {
+      return data.ownerId is string && isValidId(data.ownerId) &&
+             isValidMemberUids(data.memberUids) &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+             data.adminPinHash is string && data.adminPinHash.size() <= 128 &&
+             isOptionalString(data, 'lastInviteCode', 64) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidInvite(data) {
+      return data.shopId is string && isValidId(data.shopId) &&
+             data.shopName is string && data.shopName.size() >= 1 && data.shopName.size() <= 80 &&
+             data.ownerId is string && isValidId(data.ownerId) &&
+             data.workerId is string && isValidId(data.workerId) &&
+             data.workerUsername is string && data.workerUsername.size() >= 1 && data.workerUsername.size() <= 60 &&
+             isOptionalString(data, 'workerEmail', 120) &&
+             data.passcodeHash is string && data.passcodeHash.size() >= 1 && data.passcodeHash.size() <= 128 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidLocation(data, shopId) {
+      return data.shopId == shopId &&
+             data.ownerId is string && isValidId(data.ownerId) &&
+             isValidMemberUids(data.memberUids) &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+             data.locationType in ['SHOP', 'STORE'] &&
+             isOptionalString(data, 'description', 200) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidItem(data, shopId) {
+      return data.shopId == shopId &&
+             data.ownerId is string && isValidId(data.ownerId) &&
+             isValidMemberUids(data.memberUids) &&
+             data.locationId is string && isValidId(data.locationId) &&
+             data.locationName is string && data.locationName.size() >= 1 && data.locationName.size() <= 80 &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+             isOptionalString(data, 'brand', 80) &&
+             isOptionalString(data, 'category', 80) &&
+             data.quantity is int && data.quantity >= 0 &&
+             data.costPrice is number && data.costPrice >= 0 &&
+             data.defaultSellingPrice is number && data.defaultSellingPrice >= 0 &&
+             data.lowStockThreshold is int && data.lowStockThreshold >= 0 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidSale(data, shopId) {
+      return data.shopId == shopId &&
+             data.ownerId is string && isValidId(data.ownerId) &&
+             isValidMemberUids(data.memberUids) &&
+             data.locationId is string && isValidId(data.locationId) &&
+             data.locationName is string && data.locationName.size() >= 1 && data.locationName.size() <= 80 &&
+             data.locationType in ['SHOP', 'STORE'] &&
+             data.itemId is string && isValidId(data.itemId) &&
+             data.itemName is string && data.itemName.size() >= 1 && data.itemName.size() <= 120 &&
+             data.quantity is int && data.quantity >= 1 &&
+             data.unitCostPrice is number && data.unitCostPrice >= 0 &&
+             data.unitSellingPrice is number && data.unitSellingPrice >= 0 &&
+             data.totalAmount is number && data.totalAmount >= 0 &&
+             data.profitAmount is number &&
+             data.paymentMethod in ['CASH', 'CREDIT'] &&
+             isOptionalString(data, 'customerName', 100) &&
+             isOptionalString(data, 'creditId', 128) &&
+             data.workerId is string && data.workerId.size() >= 1 && data.workerId.size() <= 128 &&
+             data.workerName is string && data.workerName.size() >= 1 && data.workerName.size() <= 80 &&
+             data.saleEpochMillis is int && data.saleEpochMillis > 0 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidCredit(data, shopId) {
+      return data.shopId == shopId &&
+             data.ownerId is string && isValidId(data.ownerId) &&
+             isValidMemberUids(data.memberUids) &&
+             data.creditDirection in ['GIVEN', 'RECEIVED'] &&
+             data.personName is string && data.personName.size() >= 1 && data.personName.size() <= 100 &&
+             data.itemName is string && data.itemName.size() >= 1 && data.itemName.size() <= 120 &&
+             data.quantity is int && data.quantity >= 1 &&
+             data.totalAmount is number && data.totalAmount >= 0 &&
+             data.paidAmount is number && data.paidAmount >= 0 && data.paidAmount <= data.totalAmount &&
+             data.status in ['NOT_PAID', 'PARTIAL', 'PAID'] &&
+             isOptionalString(data, 'notes', 300) &&
+             isOptionalString(data, 'saleId', 128) &&
+             data.workerId is string && data.workerId.size() >= 1 && data.workerId.size() <= 128 &&
+             data.workerName is string && data.workerName.size() >= 1 && data.workerName.size() <= 80 &&
+             data.creditEpochMillis is int && data.creditEpochMillis > 0 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidWorker(data, shopId) {
+      return data.shopId == shopId &&
+             data.ownerId is string && isValidId(data.ownerId) &&
+             isValidMemberUids(data.memberUids) &&
+             data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 80 &&
+             data.username is string && data.username.size() >= 1 && data.username.size() <= 60 &&
+             isOptionalString(data, 'email', 120) &&
+             data.passcodeHash is string && data.passcodeHash.size() >= 1 && data.passcodeHash.size() <= 128 &&
+             data.roleTitle is string && data.roleTitle.size() >= 1 && data.roleTitle.size() <= 60 &&
+             isOptionalString(data, 'phone', 40) &&
+             data.accountStatus in ['ACTIVE', 'INACTIVE'] &&
+             isOptionalString(data, 'linkedUid', 128) &&
+             isOptionalBool(data, 'canSell') &&
+             isOptionalBool(data, 'canAddStock') &&
+             isOptionalBool(data, 'canEditStock') &&
+             isOptionalBool(data, 'canAddCredit') &&
+             isOptionalBool(data, 'canIncreaseCredit') &&
+             isOptionalBool(data, 'canRecordPayment') &&
+             isOptionalBool(data, 'canDelete') &&
+             isOptionalBool(data, 'canViewReports') &&
+             isOptionalBool(data, 'canEditProfile') &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidTask(data, shopId) {
+      return data.shopId == shopId &&
+             data.ownerId is string && isValidId(data.ownerId) &&
+             isValidMemberUids(data.memberUids) &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+             isOptionalString(data, 'description', 400) &&
+             data.assignedWorkerId is string && data.assignedWorkerId.size() >= 1 && data.assignedWorkerId.size() <= 128 &&
+             data.assignedWorkerName is string && data.assignedWorkerName.size() >= 1 && data.assignedWorkerName.size() <= 80 &&
+             data.priority in ['LOW', 'MEDIUM', 'HIGH'] &&
+             data.status in ['PENDING', 'IN_PROGRESS', 'COMPLETED'] &&
+             data.dueEpochMillis is int && data.dueEpochMillis > 0 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidAttendance(data, shopId) {
+      return data.shopId == shopId &&
+             data.ownerId is string && isValidId(data.ownerId) &&
+             isValidMemberUids(data.memberUids) &&
+             data.workerId is string && data.workerId.size() >= 1 && data.workerId.size() <= 128 &&
+             data.workerName is string && data.workerName.size() >= 1 && data.workerName.size() <= 80 &&
+             data.dateKey is string && data.dateKey.size() >= 1 && data.dateKey.size() <= 32 &&
+             data.checkInMillis is int && data.checkInMillis > 0 &&
+             data.checkOutMillis is int && data.checkOutMillis >= 0 &&
+             data.status in ['CLOCKED_IN', 'CLOCKED_OUT'] &&
+             isOptionalString(data, 'note', 200) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidActivity(data, shopId) {
+      return data.shopId == shopId &&
+             data.ownerId is string && isValidId(data.ownerId) &&
+             isValidMemberUids(data.memberUids) &&
+             data.actorId is string && data.actorId.size() >= 1 && data.actorId.size() <= 128 &&
+             data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 80 &&
+             data.actionType is string && data.actionType.size() >= 1 && data.actionType.size() <= 40 &&
+             data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 300 &&
+             isOptionalString(data, 'locationName', 80) &&
+             data.amount is number &&
+             data.eventEpochMillis is int && data.eventEpochMillis > 0 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    // --- Collection Rules ---
+    match /users/{userId} {
+      allow get, list: if isSignedIn() && request.auth.uid == userId;
+
+      allow create: if isSignedIn() &&
+                       isValidId(userId) &&
+                       request.auth.uid == userId &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().keys().hasAll(['userId', 'displayName', 'activeShopId', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'displayName', 'email', 'phone', 'activeShopId', 'activeWorkerId', 'createdAt', 'updatedAt']) &&
+                       isValidUserProfile(incoming());
+
+      allow update: if isSignedIn() &&
+                       isValidId(userId) &&
+                       request.auth.uid == userId &&
+                       isValidUserProfile(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'phone', 'activeShopId', 'activeWorkerId', 'updatedAt']);
+
+      allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    match /invites/{inviteCode} {
+      allow get: if isSignedIn() && isValidId(inviteCode);
+      allow list: if false;
+
+      allow create: if isSignedIn() &&
+                       isValidId(inviteCode) &&
+                       incoming().ownerId == request.auth.uid &&
+                       incoming().keys().hasAll(['shopId', 'shopName', 'ownerId', 'workerId', 'workerUsername', 'passcodeHash', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['shopId', 'shopName', 'ownerId', 'workerId', 'workerUsername', 'workerEmail', 'passcodeHash', 'createdAt', 'updatedAt']) &&
+                       isValidInvite(incoming());
+
+      allow update: if isSignedIn() &&
+                       isValidId(inviteCode) &&
+                       isValidInvite(incoming()) &&
+                       incoming().ownerId == existing().ownerId &&
+                       incoming().createdAt == existing().createdAt &&
+                       (
+                         (existing().ownerId == request.auth.uid &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['shopId', 'shopName', 'workerId', 'workerUsername', 'workerEmail', 'passcodeHash', 'updatedAt'])) ||
+                         (exists(/databases/$(database)/documents/shops/$(existing().shopId)/workers/$(existing().workerId)) &&
+                          get(/databases/$(database)/documents/shops/$(existing().shopId)/workers/$(existing().workerId)).data.linkedUid == request.auth.uid &&
+                          get(/databases/$(database)/documents/shops/$(existing().shopId)/workers/$(existing().workerId)).data.accountStatus == 'ACTIVE' &&
+                          get(/databases/$(database)/documents/shops/$(existing().shopId)/workers/$(existing().workerId)).data.canEditProfile == true &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['workerUsername', 'workerEmail', 'passcodeHash', 'updatedAt']))
+                       );
+
+      allow delete: if isSignedIn() && isValidId(inviteCode) && existing().ownerId == request.auth.uid;
+    }
+
+    match /shops/{shopId} {
+      allow get: if isSignedIn() && isValidId(shopId) &&
+                    (existing().ownerId == request.auth.uid || request.auth.uid in existing().memberUids);
+      allow list: if isSignedIn() && request.auth.uid in resource.data.memberUids;
+
+      allow create: if isSignedIn() &&
+                       isValidId(shopId) &&
+                       incoming().ownerId == request.auth.uid &&
+                       request.auth.uid in incoming().memberUids &&
+                       incoming().keys().hasAll(['ownerId', 'memberUids', 'name', 'adminPinHash', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['ownerId', 'memberUids', 'name', 'adminPinHash', 'lastInviteCode', 'createdAt', 'updatedAt']) &&
+                       isValidShop(incoming());
+
+      allow update: if isSignedIn() &&
+                       isValidId(shopId) &&
+                       isValidShop(incoming()) &&
+                       incoming().ownerId == existing().ownerId &&
+                       incoming().createdAt == existing().createdAt &&
+                       (
+                         (existing().ownerId == request.auth.uid &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'adminPinHash', 'memberUids', 'updatedAt'])) ||
+                         ('lastInviteCode' in incoming() &&
+                          isValidId(incoming().lastInviteCode) &&
+                          exists(/databases/$(database)/documents/invites/$(incoming().lastInviteCode)) &&
+                          get(/databases/$(database)/documents/invites/$(incoming().lastInviteCode)).data.shopId == shopId &&
+                          incoming().memberUids.hasAll(existing().memberUids) &&
+                          incoming().memberUids.size() >= existing().memberUids.size() &&
+                          incoming().memberUids.size() <= existing().memberUids.size() + 1 &&
+                          request.auth.uid in incoming().memberUids &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'lastInviteCode', 'updatedAt']))
+                       );
+
+      allow delete: if isSignedIn() && isValidId(shopId) && existing().ownerId == request.auth.uid;
+
+      match /locations/{locationId} {
+        allow get: if isValidId(locationId) && isShopMemberRead(shopId);
+        allow list: if isShopMemberRead(shopId);
+
+        allow create: if isSignedIn() &&
+                         isValidId(locationId) &&
+                         isValidLocation(incoming(), shopId) &&
+                         incoming().keys().hasAll(['shopId', 'ownerId', 'memberUids', 'name', 'locationType', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['shopId', 'ownerId', 'memberUids', 'name', 'locationType', 'description', 'createdAt', 'updatedAt']) &&
+                         isShopMemberByParent(shopId) &&
+                         incoming().ownerId == parentShopOwner(shopId) &&
+                         (incoming().ownerId == request.auth.uid || workerHasPerm(shopId, 'canAddStock'));
+
+        allow update: if isSignedIn() &&
+                         isValidId(locationId) &&
+                         isValidLocation(incoming(), shopId) &&
+                         incoming().ownerId == existing().ownerId &&
+                         incoming().shopId == existing().shopId &&
+                         incoming().createdAt == existing().createdAt &&
+                         isShopMemberRead(shopId) &&
+                         (
+                           (existing().ownerId == request.auth.uid &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'memberUids', 'updatedAt'])) ||
+                           (workerHasPerm(shopId, 'canEditStock') &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'updatedAt']))
+                         );
+
+        allow delete: if isSignedIn() && isValidId(locationId) && (existing().ownerId == request.auth.uid || workerHasPerm(shopId, 'canDelete'));
+      }
+
+      match /items/{itemId} {
+        allow get: if isValidId(itemId) && isShopMemberRead(shopId);
+        allow list: if isShopMemberRead(shopId);
+
+        allow create: if isSignedIn() &&
+                         isValidId(itemId) &&
+                         isValidItem(incoming(), shopId) &&
+                         incoming().keys().hasAll(['shopId', 'ownerId', 'memberUids', 'locationId', 'locationName', 'name', 'quantity', 'costPrice', 'defaultSellingPrice', 'lowStockThreshold', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['shopId', 'ownerId', 'memberUids', 'locationId', 'locationName', 'name', 'brand', 'category', 'quantity', 'costPrice', 'defaultSellingPrice', 'lowStockThreshold', 'createdAt', 'updatedAt']) &&
+                         isShopMemberByParent(shopId) &&
+                         incoming().ownerId == parentShopOwner(shopId) &&
+                         (incoming().ownerId == request.auth.uid || workerHasPerm(shopId, 'canAddStock'));
+
+        allow update: if isSignedIn() &&
+                         isValidId(itemId) &&
+                         isValidItem(incoming(), shopId) &&
+                         incoming().ownerId == existing().ownerId &&
+                         incoming().shopId == existing().shopId &&
+                         incoming().createdAt == existing().createdAt &&
+                         isShopMemberRead(shopId) &&
+                         (
+                           (existing().ownerId == request.auth.uid &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['locationId', 'locationName', 'name', 'brand', 'category', 'quantity', 'costPrice', 'defaultSellingPrice', 'lowStockThreshold', 'memberUids', 'updatedAt'])) ||
+                           (workerHasPerm(shopId, 'canEditStock') &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['locationId', 'locationName', 'name', 'brand', 'category', 'quantity', 'costPrice', 'defaultSellingPrice', 'lowStockThreshold', 'updatedAt'])) ||
+                           (workerHasPerm(shopId, 'canSell') &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['quantity', 'updatedAt']))
+                         );
+
+        allow delete: if isSignedIn() && isValidId(itemId) && (existing().ownerId == request.auth.uid || workerHasPerm(shopId, 'canDelete'));
+      }
+
+      match /sales/{saleId} {
+        allow get: if isValidId(saleId) && isShopMemberRead(shopId);
+        allow list: if isShopMemberRead(shopId);
+
+        allow create: if isSignedIn() &&
+                         isValidId(saleId) &&
+                         isValidSale(incoming(), shopId) &&
+                         incoming().keys().hasAll(['shopId', 'ownerId', 'memberUids', 'locationId', 'locationName', 'locationType', 'itemId', 'itemName', 'quantity', 'unitCostPrice', 'unitSellingPrice', 'totalAmount', 'profitAmount', 'paymentMethod', 'workerId', 'workerName', 'saleEpochMillis', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['shopId', 'ownerId', 'memberUids', 'locationId', 'locationName', 'locationType', 'itemId', 'itemName', 'quantity', 'unitCostPrice', 'unitSellingPrice', 'totalAmount', 'profitAmount', 'paymentMethod', 'customerName', 'creditId', 'workerId', 'workerName', 'saleEpochMillis', 'createdAt', 'updatedAt']) &&
+                         isShopMemberByParent(shopId) &&
+                         incoming().ownerId == parentShopOwner(shopId) &&
+                         (incoming().ownerId == request.auth.uid || workerHasPerm(shopId, 'canSell'));
+
+        allow update: if isSignedIn() &&
+                         isValidId(saleId) &&
+                         isValidSale(incoming(), shopId) &&
+                         existing().ownerId == request.auth.uid &&
+                         incoming().ownerId == existing().ownerId &&
+                         incoming().shopId == existing().shopId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']);
+
+        allow delete: if isSignedIn() && isValidId(saleId) && (existing().ownerId == request.auth.uid || workerHasPerm(shopId, 'canDelete'));
+      }
+
+      match /credits/{creditId} {
+        allow get: if isValidId(creditId) && isShopMemberRead(shopId);
+        allow list: if isShopMemberRead(shopId);
+
+        allow create: if isSignedIn() &&
+                         isValidId(creditId) &&
+                         isValidCredit(incoming(), shopId) &&
+                         incoming().keys().hasAll(['shopId', 'ownerId', 'memberUids', 'creditDirection', 'personName', 'itemName', 'quantity', 'totalAmount', 'paidAmount', 'status', 'workerId', 'workerName', 'creditEpochMillis', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['shopId', 'ownerId', 'memberUids', 'creditDirection', 'personName', 'itemName', 'quantity', 'totalAmount', 'paidAmount', 'status', 'notes', 'saleId', 'workerId', 'workerName', 'creditEpochMillis', 'createdAt', 'updatedAt']) &&
+                         isShopMemberByParent(shopId) &&
+                         incoming().ownerId == parentShopOwner(shopId) &&
+                         (incoming().ownerId == request.auth.uid || workerHasPerm(shopId, 'canAddCredit') || workerHasPerm(shopId, 'canSell'));
+
+        allow update: if isSignedIn() &&
+                         isValidId(creditId) &&
+                         isValidCredit(incoming(), shopId) &&
+                         incoming().ownerId == existing().ownerId &&
+                         incoming().shopId == existing().shopId &&
+                         incoming().createdAt == existing().createdAt &&
+                         isShopMemberRead(shopId) &&
+                         (
+                           (existing().ownerId == request.auth.uid &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['quantity', 'totalAmount', 'paidAmount', 'status', 'notes', 'creditEpochMillis', 'memberUids', 'updatedAt'])) ||
+                           (workerHasPerm(shopId, 'canRecordPayment') &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['paidAmount', 'status', 'notes', 'updatedAt'])) ||
+                           (workerHasPerm(shopId, 'canIncreaseCredit') &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['quantity', 'totalAmount', 'status', 'notes', 'creditEpochMillis', 'updatedAt']))
+                         );
+
+        allow delete: if isSignedIn() && isValidId(creditId) && (existing().ownerId == request.auth.uid || workerHasPerm(shopId, 'canDelete'));
+      }
+
+      match /workers/{workerId} {
+        allow get: if isValidId(workerId) && isShopMemberRead(shopId);
+        allow list: if isShopMemberRead(shopId);
+
+        allow create: if isSignedIn() &&
+                         isValidId(workerId) &&
+                         isValidWorker(incoming(), shopId) &&
+                         incoming().keys().hasAll(['shopId', 'ownerId', 'memberUids', 'fullName', 'username', 'passcodeHash', 'roleTitle', 'accountStatus', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['shopId', 'ownerId', 'memberUids', 'fullName', 'username', 'email', 'passcodeHash', 'roleTitle', 'phone', 'accountStatus', 'linkedUid', 'canSell', 'canAddStock', 'canEditStock', 'canAddCredit', 'canIncreaseCredit', 'canRecordPayment', 'canDelete', 'canViewReports', 'canEditProfile', 'createdAt', 'updatedAt']) &&
+                         isShopMemberByParent(shopId) &&
+                         incoming().ownerId == request.auth.uid;
+
+        allow update: if isSignedIn() &&
+                         isValidId(workerId) &&
+                         isValidWorker(incoming(), shopId) &&
+                         incoming().ownerId == existing().ownerId &&
+                         incoming().shopId == existing().shopId &&
+                         incoming().createdAt == existing().createdAt &&
+                         (
+                           (existing().ownerId == request.auth.uid &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'username', 'email', 'passcodeHash', 'roleTitle', 'phone', 'accountStatus', 'linkedUid', 'canSell', 'canAddStock', 'canEditStock', 'canAddCredit', 'canIncreaseCredit', 'canRecordPayment', 'canDelete', 'canViewReports', 'canEditProfile', 'memberUids', 'updatedAt'])) ||
+                           (isShopMemberRead(shopId) &&
+                            incoming().linkedUid == request.auth.uid &&
+                            (
+                              !('linkedUid' in existing()) ||
+                              existing().linkedUid == null ||
+                              existing().linkedUid == request.auth.uid ||
+                              (
+                                exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+                                get(/databases/$(database)/documents/users/$(request.auth.uid)).data.activeShopId == shopId &&
+                                get(/databases/$(database)/documents/users/$(request.auth.uid)).data.activeWorkerId == workerId
+                              )
+                            ) &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['linkedUid', 'updatedAt'])) ||
+                           (isShopMemberRead(shopId) &&
+                            existing().linkedUid == request.auth.uid &&
+                            existing().accountStatus == 'ACTIVE' &&
+                            'canEditProfile' in existing() &&
+                            existing().canEditProfile == true &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'username', 'email', 'phone', 'passcodeHash', 'updatedAt']))
+                         );
+
+        allow delete: if isSignedIn() && isValidId(workerId) && existing().ownerId == request.auth.uid;
+      }
+
+      match /tasks/{taskId} {
+        allow get: if isValidId(taskId) && isShopMemberRead(shopId);
+        allow list: if isShopMemberRead(shopId);
+
+        allow create: if isSignedIn() &&
+                         isValidId(taskId) &&
+                         isValidTask(incoming(), shopId) &&
+                         incoming().keys().hasAll(['shopId', 'ownerId', 'memberUids', 'title', 'assignedWorkerId', 'assignedWorkerName', 'priority', 'status', 'dueEpochMillis', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['shopId', 'ownerId', 'memberUids', 'title', 'description', 'assignedWorkerId', 'assignedWorkerName', 'priority', 'status', 'dueEpochMillis', 'createdAt', 'updatedAt']) &&
+                         isShopMemberByParent(shopId) &&
+                         incoming().ownerId == request.auth.uid;
+
+        allow update: if isSignedIn() &&
+                         isValidId(taskId) &&
+                         isValidTask(incoming(), shopId) &&
+                         incoming().ownerId == existing().ownerId &&
+                         incoming().shopId == existing().shopId &&
+                         incoming().createdAt == existing().createdAt &&
+                         isShopMemberRead(shopId) &&
+                         (
+                           (existing().ownerId == request.auth.uid &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'description', 'assignedWorkerId', 'assignedWorkerName', 'priority', 'status', 'dueEpochMillis', 'memberUids', 'updatedAt'])) ||
+                           (existing().status != 'COMPLETED' &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+                         );
+
+        allow delete: if isSignedIn() && isValidId(taskId) && existing().ownerId == request.auth.uid;
+      }
+
+      match /attendance/{attendanceId} {
+        allow get: if isValidId(attendanceId) && isShopMemberRead(shopId);
+        allow list: if isShopMemberRead(shopId);
+
+        allow create: if isSignedIn() &&
+                         isValidId(attendanceId) &&
+                         isValidAttendance(incoming(), shopId) &&
+                         incoming().keys().hasAll(['shopId', 'ownerId', 'memberUids', 'workerId', 'workerName', 'dateKey', 'checkInMillis', 'checkOutMillis', 'status', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['shopId', 'ownerId', 'memberUids', 'workerId', 'workerName', 'dateKey', 'checkInMillis', 'checkOutMillis', 'status', 'note', 'createdAt', 'updatedAt']) &&
+                         isShopMemberByParent(shopId) &&
+                         incoming().ownerId == parentShopOwner(shopId);
+
+        allow update: if isSignedIn() &&
+                         isValidId(attendanceId) &&
+                         isValidAttendance(incoming(), shopId) &&
+                         incoming().ownerId == existing().ownerId &&
+                         incoming().shopId == existing().shopId &&
+                         incoming().createdAt == existing().createdAt &&
+                         isShopMemberRead(shopId) &&
+                         (
+                           (existing().ownerId == request.auth.uid &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['checkOutMillis', 'status', 'note', 'memberUids', 'updatedAt'])) ||
+                           (existing().status == 'CLOCKED_IN' &&
+                            incoming().diff(existing()).affectedKeys().hasOnly(['checkOutMillis', 'status', 'note', 'updatedAt']))
+                         );
+
+        allow delete: if isSignedIn() && isValidId(attendanceId) && existing().ownerId == request.auth.uid;
+      }
+
+      match /activities/{activityId} {
+        allow get: if isSignedIn() && isValidId(activityId) && existing().ownerId == request.auth.uid;
+        allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isSignedIn() &&
+                         isValidId(activityId) &&
+                         isValidActivity(incoming(), shopId) &&
+                         incoming().keys().hasAll(['shopId', 'ownerId', 'memberUids', 'actorId', 'actorName', 'actionType', 'summary', 'amount', 'eventEpochMillis', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['shopId', 'ownerId', 'memberUids', 'actorId', 'actorName', 'actionType', 'summary', 'locationName', 'amount', 'eventEpochMillis', 'createdAt', 'updatedAt']) &&
+                         isShopMemberByParent(shopId) &&
+                         incoming().ownerId == parentShopOwner(shopId);
+
+        allow update: if isSignedIn() &&
+                         isValidId(activityId) &&
+                         isValidActivity(incoming(), shopId) &&
+                         existing().ownerId == request.auth.uid &&
+                         incoming().ownerId == existing().ownerId &&
+                         incoming().shopId == existing().shopId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']);
+
+        allow delete: if isSignedIn() && isValidId(activityId) && existing().ownerId == request.auth.uid;
+      }
+    }
+  }
+}

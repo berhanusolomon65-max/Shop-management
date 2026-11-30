@@ -1,0 +1,6 @@
+{
+  "name": "ShopLedger",
+  "description": "Online shop and multi-store inventory, flexible cash and credit sales, Ethiopian calendar reporting, worker tasks, activity logs, and attendance management.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
