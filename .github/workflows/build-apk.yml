@@ -33,19 +33,34 @@ jobs:
               "$SDKMANAGER" --sdk_root="$SDK_DIR" "$pkg" || echo "Skipped/warn: $pkg"
             done
           fi
-          ls -la "$SDK_DIR/platforms" || true
 
-      - name: Prepare debug keystore and .env
+      - name: Prepare Firebase config, keystore, and .env
+        env:
+          GOOGLE_SERVICES_JSON_SECRET: ${{ secrets.GOOGLE_SERVICES_JSON }}
+          DEBUG_KEYSTORE_BASE64_SECRET: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
         run: |
-          if [ -f debug.keystore.base64 ]; then
-            tr -d '\n\r ' < debug.keystore.base64 | base64 -d > debug.keystore
+          if [ -n "$GOOGLE_SERVICES_JSON_SECRET" ] && [ ! -f app/google-services.json ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON_SECRET" > app/google-services.json
+            echo "Restored app/google-services.json from GitHub Secret."
+          elif [ ! -f app/google-services.json ]; then
+            echo "::warning::app/google-services.json is missing! Add GOOGLE_SERVICES_JSON secret in GitHub repo settings so Firebase & Google Sign-In work in the APK."
           fi
+
+          if [ -n "$DEBUG_KEYSTORE_BASE64_SECRET" ]; then
+            printf '%s' "$DEBUG_KEYSTORE_BASE64_SECRET" | tr -d '\n\r ' | base64 -d > debug.keystore
+            echo "Restored debug.keystore from GitHub Secret."
+          elif [ -f debug.keystore.base64 ]; then
+            tr -d '\n\r ' < debug.keystore.base64 | base64 -d > debug.keystore
+            echo "Restored debug.keystore from debug.keystore.base64."
+          fi
+
           if [ ! -f debug.keystore ]; then
             keytool -genkeypair -v -keystore debug.keystore \
               -storepass android -alias androiddebugkey -keypass android \
               -keyalg RSA -keysize 2048 -validity 10000 \
               -dname "CN=Android Debug,O=Android,C=US"
           fi
+
           if [ ! -f .env ]; then
             if [ -f .env.example ]; then
               cp .env.example .env
